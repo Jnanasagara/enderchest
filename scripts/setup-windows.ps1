@@ -81,6 +81,14 @@ function Assert-StorageFolder([string]$StorageRoot, [bool]$Resume) {
   } else { New-Item -ItemType Directory -Path $objects -Force | Out-Null }
 }
 
+function Assert-DockerStorageMount([string]$StorageRoot) {
+  $objects = (Join-Path $StorageRoot "objects").Replace("\", "/")
+  $output = & docker run --rm --mount "type=bind,source=$objects,target=/enderchest-storage,readonly" node:22-bookworm node -e "require('node:fs').readdirSync('/enderchest-storage')" 2>&1
+  if ($LASTEXITCODE -ne 0) {
+    throw "Docker Desktop cannot access the storage folder '$objects'. $($output | Out-String) Open Docker Desktop Settings > Resources > File Sharing, share that drive or folder, apply the change, then rerun setup from this same folder. No stored data was removed."
+  }
+}
+
 try {
   Set-Location $root
   if (!(Get-Command docker -ErrorAction SilentlyContinue)) { throw "Docker Desktop was not found. Install it, start it, then rerun setup: https://docs.docker.com/desktop/setup/install/windows-install/" }
@@ -99,6 +107,7 @@ try {
     if (!(Test-Path -LiteralPath $storageFile)) { throw "Setup storage record is missing. No data was changed." }
     $storageRoot = (Get-Content -LiteralPath $storageFile -Raw).Trim()
     Assert-StorageFolder $storageRoot $true
+    Assert-DockerStorageMount $storageRoot
   } else {
     Assert-FreshInstall
     Assert-PortAvailable 3000
@@ -106,6 +115,7 @@ try {
     if (!(Test-Path -LiteralPath $pendingEnv) -or !(Test-Path -LiteralPath $pendingStorage)) { throw "Setup is incomplete. No existing data was changed." }
     $storageRoot = (Get-Content -LiteralPath $pendingStorage -Raw).Trim()
     Assert-StorageFolder $storageRoot $false
+    Assert-DockerStorageMount $storageRoot
     Invoke-Docker @("compose", "--env-file", "docker/.env.pending", "-f", "docker/docker-compose.yml", "-f", "docker/compose.install.yml", "config", "--quiet")
     Move-Item -LiteralPath $pendingStorage -Destination $storageFile
     Move-Item -LiteralPath $pendingEnv -Destination $envFile

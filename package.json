@@ -1,6 +1,6 @@
 {
   "name": "enderchest",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -12,7 +12,7 @@
     "test:s3": "node --env-file=docker/.env --import tsx tests/s3-presigned-smoke.mjs",
     "test:unit": "node --import tsx --test tests/parse-upload.test.mjs tests/public-url.test.mjs tests/public-link.test.mjs tests/publish-config.test.mjs tests/request.test.mjs tests/host-status.test.mjs",
     "test:security": "node --test tests/security-api.test.mjs",
-    "test:setup": "node --test tests/setup-wizard.test.mjs tests/setup-wizard-web.test.mjs",
+    "test:setup": "node --test tests/setup-wizard.test.mjs tests/setup-wizard-web.test.mjs tests/setup-storage-mount.test.mjs",
     "build:release": "node scripts/build-release.mjs"
   },
   "dependencies": {

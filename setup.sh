@@ -38,8 +38,20 @@ fresh_install() {
 }
 
 storage_folder() {
-  local target="$1" resume="$2" entry
+  local target="$1" resume="$2" entry mount_root rest user_name volume_name
   [[ "$target" == /* && "$target" != / ]] || fail "Storage path must be an absolute Linux folder path."
+  case "$target" in
+    /media/*|/run/media/*)
+      if [[ "$target" == /run/media/* ]]; then mount_root=/run/media; else mount_root=/media; fi
+      rest="${target#"$mount_root"/}"
+      [[ "$rest" == */* ]] || fail "Choose a mounted drive folder under $mount_root/<user>/<drive>. No data was changed."
+      user_name="${rest%%/*}"
+      rest="${rest#*/}"
+      volume_name="${rest%%/*}"
+      mount_root="$mount_root/$user_name/$volume_name"
+      mountpoint -q -- "$mount_root" || fail "Storage drive is not mounted at '$mount_root'. Mount it first, then rerun setup. No data was changed."
+      ;;
+  esac
   [[ ! -L "$target" ]] || fail "Storage folder cannot be a symbolic link."
   if [[ -e "$target" ]]; then
     [[ -d "$target" ]] || fail "Storage path is not a folder."
@@ -57,6 +69,19 @@ storage_folder() {
   [[ ! -L "$target/objects" ]] || fail "Objects folder cannot be a symbolic link."
   [[ ! -e "$target/objects" || -d "$target/objects" ]] || fail "Objects path is not a folder."
   mkdir -p -- "$target/objects"
+}
+
+check_storage_mount() {
+  local target="$1" output
+  if ! output="$(docker run --rm --mount "type=bind,source=$target/objects,target=/enderchest-storage,readonly" node:22-bookworm node -e "require('node:fs').readdirSync('/enderchest-storage')" 2>&1)"; then
+    printf 'Docker could not access the storage folder: %s/objects\n%s\n' "$target" "$output" >&2
+    if [[ "$(docker info --format '{{.OperatingSystem}}' 2>/dev/null)" == *Docker\ Desktop* ]]; then
+      printf 'Docker Desktop: open Settings > Resources > File Sharing, add the chosen drive or storage folder, apply the change, and wait for Docker to restart. A folder under your home directory is another option for a NEW installation.\n' >&2
+    else
+      printf 'Check that the drive is mounted and that the Docker daemon can read this path.\n' >&2
+    fi
+    fail "Storage is unchanged. Rerun bash setup.sh from this same extracted folder after fixing Docker access; do not delete Docker volumes or the storage folder."
+  fi
 }
 
 wizard_web() {
@@ -85,6 +110,7 @@ if [[ -f "$env_file" ]]; then
   [[ -f "$storage_file" ]] || fail "Setup storage record is missing. No data was changed."
   storage_root="$(<"$storage_file")"
   storage_folder "$storage_root" true
+  check_storage_mount "$storage_root"
 else
   fresh_install
   port_available 3000 || fail "Port 3000 is already in use. Close the other app using it, then rerun setup. No EnderChest data was changed."
@@ -99,6 +125,7 @@ else
   [[ -f "$pending_env" && -f "$pending_storage" ]] || fail "Setup is incomplete. No existing data was changed."
   storage_root="$(<"$pending_storage")"
   storage_folder "$storage_root" false
+  check_storage_mount "$storage_root"
   docker compose --env-file docker/.env.pending -f docker/docker-compose.yml -f docker/compose.install.yml config --quiet
   mv -- "$pending_storage" "$storage_file"
   mv -- "$pending_env" "$env_file"

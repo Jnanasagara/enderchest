@@ -86,6 +86,8 @@ matching database and object backup together during a planned restore.
 | Symptom | Check |
 | --- | --- |
 | Setup cannot reach Docker | Start Docker Desktop or Docker Engine, then run `docker info` and `docker compose version`. On Linux, check your Docker group access. |
+| Docker cannot mount the storage folder | On Docker Desktop for Linux, open Settings > Resources > File Sharing and add the selected drive or folder, especially for paths under `/media`. Apply the change, wait for Docker to restart, then rerun `bash setup.sh` from the **same installed folder**. Keep its `docker/.env`, Docker volumes, and object folder. On Windows, check File Sharing for the selected drive. |
+| Removable storage drive is not mounted | Mount the drive at its original path before running setup. Do not let setup use an empty directory on the system disk in its place. |
 | App unavailable on localhost | Run the health check; inspect `docker compose ... ps` and logs. Check whether port 3000 is in use. |
 | Login works locally but public link fails | Verify the tunnel or Caddy is running, DNS points to this host, HTTPS has no certificate warning, and `docker/.env.public` matches the published address. |
 | Upload or download fails | Check free disk space on the object storage drive and Docker volume drive. Inspect app and Garage logs. |
