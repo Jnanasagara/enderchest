@@ -1,8 +1,16 @@
 # Operating EnderChest
 
 Run these commands from the installed EnderChest directory. Keep `docker/.env`,
-`docker/.env.public` (when present), and the selected storage folder with that
+`docker/.env.public` (when present), `docker/.env.storage-identity`, and the selected storage folder with that
 installation. The public product website does not operate individual hosts.
+
+The effective Docker configuration is the authority for a guided installation's
+storage path. Setup verifies that the app and Garage bind the same `objects`
+folder, then reconstructs a missing or stale `.setup-storage-path` record from
+that configuration. It can also recover interrupted pending-settings writes or
+path-record promotion without replacing saved credentials. Established storage
+must still pass the identity check. Publishing runs the same check before
+starting services, including when the derived path record is missing.
 
 ## Check health
 
@@ -74,6 +82,14 @@ The chosen storage folder and Docker volumes are live data, not backups.
    and applies database migrations. For a manual installation, run the same
    `docker compose ... up -d --build --wait` command used for that host, including
    its install or publishing overlay when applicable.
+   On the first update of an older guided installation, setup may ask you to
+   record its storage identity. Verify that the original drive is mounted and
+   its existing `objects` folder contains your Garage data, then run
+   `bash setup.sh --adopt-storage` on Linux or
+   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-windows.ps1 -AdoptStorage`
+   on Windows once. Setup requires the existing folders and never creates
+   replacement storage while resuming. Later runs verify the saved identity
+   against `objects/.enderchest-storage-id`; keep that marker with your storage.
 6. Run the health check and test login, upload, and download. Published hosts
    should also test an invite link and a download from outside the home network.
 
@@ -87,7 +103,13 @@ matching database and object backup together during a planned restore.
 | --- | --- |
 | Setup cannot reach Docker | Start Docker Desktop or Docker Engine, then run `docker info` and `docker compose version`. On Linux, check your Docker group access. |
 | Docker cannot mount the storage folder | On Docker Desktop for Linux, open Settings > Resources > File Sharing and add the selected drive or folder, especially for paths under `/media`. Apply the change, wait for Docker to restart, then rerun `bash setup.sh` from the **same installed folder**. Keep its `docker/.env`, Docker volumes, and object folder. On Windows, check File Sharing for the selected drive. |
+| Docker cannot mount `docker/garage.toml` or another installer file | In Docker Desktop Settings > Resources > File Sharing, add the extracted EnderChest installation folder as well as the storage drive. Apply and restart Docker Desktop, then rerun setup from the same folder. |
 | Removable storage drive is not mounted | Mount the drive at its original path before running setup. Do not let setup use an empty directory on the system disk in its place. |
+| Storage identity is missing or different | Reconnect the original storage folder and keep `docker/.env.storage-identity` with this installation. Do not create a replacement marker or use adoption to bypass an existing identity mismatch. For an older guided installation without any saved identity, follow the one-time adoption step above after checking its original mounted data. |
+| An unfinished storage-folder choice was rejected | Setup reopens a correction page or terminal prompt and keeps the saved administrator and server secrets. To change an unfinished choice explicitly, run `bash setup.sh --edit-pending` (add `--web` for an SSH-forwarded browser), or `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-windows.ps1 -EditPending`. Finalized `.env` files are never edited by this correction flow. |
+| Setup rejects a folder inside the application source | Choose storage outside `public`, `app`, `docker`, and the other source directories. The default `enderchest-data` folder alongside them is supported. Old unfinished settings are checked again before startup and can be corrected without replacing credentials. |
+| Older pending settings fail Docker configuration parsing | Storage correction preserves saved credentials, so it cannot repair a password serialized by an older installer. Before first startup, privately back up and remove only `docker/.env.pending` and `docker/.setup-storage-path.pending`, then rerun setup and reenter the account. Keep any finalized `docker/.env`, Docker volumes, and stored files. Setup refuses a fresh account setup when it finds an existing installation. |
+| Windows pending settings contain an invalid storage path | Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-windows.ps1 -EditPending` to correct the folder while preserving the saved account and secrets. New choices reject reserved Windows names and characters. |
 | App unavailable on localhost | Run the health check; inspect `docker compose ... ps` and logs. Check whether port 3000 is in use. |
 | Login works locally but public link fails | Verify the tunnel or Caddy is running, DNS points to this host, HTTPS has no certificate warning, and `docker/.env.public` matches the published address. |
 | Upload or download fails | Check free disk space on the object storage drive and Docker volume drive. Inspect app and Garage logs. |
@@ -103,5 +125,12 @@ docker compose --env-file docker/.env -f docker/docker-compose.yml logs --tail=1
 
 If a guided installation uses a storage folder, include
 `-f docker/compose.install.yml` before `ps` or `logs`. Include the publishing
-overlay when diagnosing Caddy or the hourly cleanup service. Never use
+overlay when diagnosing Caddy. The base stack's cleanup service runs every minute. Never use
 `down --volumes` on a host with user data.
+
+For guided installations, saved infrastructure settings take precedence over
+unrelated shell database/S3 variables across setup, publishing, backup and
+recovery. Optional tuning, `ENDER_BACKUP_ROOT` and `COMPOSE_PROJECT_NAME` remain
+supported overrides. Fresh setup inspects the selected project's actual volume
+names and stops if any already exist. Manual configurations retain their normal
+Compose environment overrides.

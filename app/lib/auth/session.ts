@@ -1,30 +1,34 @@
 import crypto from "crypto";
 import { query } from "@/app/lib/db";
 import { cookies } from "next/headers";
+import type { PoolClient } from "pg";
 
 export const SESSION_TTL_DAYS = 7;
 const PRUNE_PROBABILITY = 0.02;
+const SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 async function maybePruneExpiredSessions(): Promise<void> {
   if (Math.random() > PRUNE_PROBABILITY) return;
   await deleteExpiredSessions();
 }
 
-export async function createSession(userId: string): Promise<string> {
+export async function createSession(userId: string, client?: PoolClient): Promise<string> {
   const sessionId = crypto.randomUUID();
 
   const expiresAt = new Date();
   expiresAt.setDate(expiresAt.getDate() + SESSION_TTL_DAYS);
 
-  await maybePruneExpiredSessions();
+  // A caller holding a transaction must not need a second pooled connection.
+  if (!client) await maybePruneExpiredSessions();
 
-  await query(
+  const sql =
     `
     INSERT INTO sessions (id, user_id, expires_at)
     VALUES ($1, $2, $3)
-    `,
-    [sessionId, userId, expiresAt]
-  );
+    `;
+  const values = [sessionId, userId, expiresAt];
+  if (client) await client.query(sql, values);
+  else await query(sql, values);
 
   return sessionId;
 }
@@ -37,7 +41,7 @@ export async function getSessionUser(sessionId?: string) {
     sessionId = cookieStore.get("session")?.value;
   }
 
-  if (!sessionId) return null;
+  if (typeof sessionId !== "string" || !SESSION_ID_PATTERN.test(sessionId)) return null;
 
   await maybePruneExpiredSessions();
 
@@ -58,24 +62,25 @@ export async function getSessionUser(sessionId?: string) {
   return sessions[0].user_id;
 }
 
-export async function deleteSession(sessionId: string): Promise<void> {
-  await query(
+export async function deleteSession(sessionId: string, client?: PoolClient): Promise<void> {
+  if (typeof sessionId !== "string" || !SESSION_ID_PATTERN.test(sessionId)) return;
+  const sql =
     `
     DELETE FROM sessions
     WHERE id = $1
-    `,
-    [sessionId]
-  );
+    `;
+  if (client) await client.query(sql, [sessionId]);
+  else await query(sql, [sessionId]);
 }
 
-export async function deleteUserSessions(userId: string): Promise<void> {
-  await query(
+export async function deleteUserSessions(userId: string, client?: PoolClient): Promise<void> {
+  const sql =
     `
     DELETE FROM sessions
     WHERE user_id = $1
-    `,
-    [userId]
-  );
+    `;
+  if (client) await client.query(sql, [userId]);
+  else await query(sql, [userId]);
 }
 
 

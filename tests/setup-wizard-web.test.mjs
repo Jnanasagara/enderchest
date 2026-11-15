@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import path from "node:path";
 import { test } from "node:test";
 import { chromium } from "playwright-core";
+import { renderSetupEnv } from "../scripts/setup-wizard-core.mjs";
 
 async function freePort() {
   const server = createServer();
@@ -73,7 +75,7 @@ test("web wizard creates a new setup and refuses to overwrite it", async () => {
     });
     assert.equal(exitCode, 0);
     const output = await readFile(path.join(root, "docker/.env.pending"), "utf8");
-    assert.match(output, /^ENDER_STORAGE_ROOT='D:\/Family Files'$/m);
+    assert.match(output, /^ENDER_STORAGE_ROOT="D:\/Family Files"$/m);
     assert.equal(await readFile(path.join(root, "docker/.setup-storage-path.pending"), "utf8"), "D:/Family Files");
     const retry = spawnSync(process.execPath, args, { cwd: root, env, encoding: "utf8" });
     assert.notEqual(retry.status, 0);
@@ -138,8 +140,51 @@ test("Linux web wizard saves settings from a browser form", async () => {
       await page.getByRole("heading", { name: "Settings saved" }).waitFor();
     } finally { await browser.close(); }
     assert.equal(await readFile(path.join(root, "docker/.setup-storage-path.pending"), "utf8"), "/srv/enderchest-files");
-    assert.match(await readFile(path.join(root, "docker/.env.pending"), "utf8"), /^ENDER_STORAGE_ROOT='\/srv\/enderchest-files'$/m);
+    assert.match(await readFile(path.join(root, "docker/.env.pending"), "utf8"), /^ENDER_STORAGE_ROOT="\/srv\/enderchest-files"$/m);
   } finally {
     if (child.exitCode === null) child.kill();
+  }
+});
+
+for (const sidecar of [true, false]) test(`explicit pending-storage correction preserves credentials with ${sidecar ? "existing" : "missing"} storage record`, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "enderchest-pending-edit-"));
+  await mkdir(path.join(root, "scripts"));
+  await mkdir(path.join(root, "docker"));
+  for (const file of ["setup-wizard.mjs", "setup-wizard-core.mjs"]) await copyFile(`scripts/${file}`, path.join(root, "scripts", file));
+  await copyFile("docker/env.example", path.join(root, "docker/env.example"));
+  const original = renderSetupEnv(await readFile("docker/env.example", "utf8"), { email: "old-admin@example.com", password: "OriginalPass#1234", storageRoot: "D:/Rejected Folder" });
+  await writeFile(path.join(root, "docker/.env.pending"), original);
+  if (sidecar) await writeFile(path.join(root, "docker/.setup-storage-path.pending"), "D:/Rejected Folder");
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const args = [path.join(root, "scripts/setup-wizard.mjs"), "web", "--edit-pending"];
+  const env = { ...process.env, ENDER_HOST_OS: "windows", ENDER_HOST_ROOT: "D:/EnderChest", ENDER_SETUP_PORT: String(port), ENDER_SETUP_BIND: "127.0.0.1" };
+  const child = spawn(process.execPath, args, { env, stdio: "ignore" });
+  try {
+    let ready = false;
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try { ready = (await fetch(`${base}/health`)).ok; if (ready) break; } catch { /* Starting. */ }
+      if (child.exitCode !== null) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.ok(ready, "Pending correction wizard must start");
+    const form = await (await fetch(base)).text();
+    assert.doesNotMatch(form, /OriginalPass|name="password"|name="email"/);
+    if (sidecar) assert.match(form, /Rejected Folder/);
+    const token = form.match(/name="token" value="([a-f0-9]+)"/)?.[1];
+    const response = await fetch(`${base}/create`, { method: "POST", headers: { origin: base, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token, storageRoot: "D:/Corrected Folder" }) });
+    assert.equal(response.status, 200, await response.text());
+    const next = await readFile(path.join(root, "docker/.env.pending"), "utf8");
+    assert.equal(next, original.replace(/^ENDER_STORAGE_ROOT=.*$/m, 'ENDER_STORAGE_ROOT="D:/Corrected Folder"'));
+    assert.equal(await readFile(path.join(root, "docker/.setup-storage-path.pending"), "utf8"), "D:/Corrected Folder");
+    if (child.exitCode === null) await new Promise(resolve => child.once("exit", resolve));
+    await writeFile(path.join(root, "docker/.env"), "finalized-configuration");
+    const retry = spawnSync(process.execPath, args, { env, encoding: "utf8" });
+    assert.notEqual(retry.status, 0);
+    assert.equal(await readFile(path.join(root, "docker/.env"), "utf8"), "finalized-configuration");
+    assert.equal(await readFile(path.join(root, "docker/.env.pending"), "utf8"), next);
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await rm(root, { recursive: true, force: true });
   }
 });

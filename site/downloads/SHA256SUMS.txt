@@ -1,2 +1,2 @@
-713fd262570cfd92bd5da7fd5591453f6f2e97bf5ee175108452a4f1916b7dcc  EnderChest-0.1.4.tar.gz
-3f25643e6bfd036ffcb22b1d55fafb3cce19a720d79e1e8b6e772c354e08c7c0  EnderChest-0.1.4.zip
+861717b2cad7d49ef6167c2aadb1f16df563e0b28b989df88a56c3b7350e9046  EnderChest-0.1.5.tar.gz
+8c641f4ec99f3f6af465fc5efc9dfa136f4611107fff7c6cba22bd9d5e580d62  EnderChest-0.1.5.zip

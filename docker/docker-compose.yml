@@ -154,6 +154,17 @@ services:
       retries: 10
     restart: unless-stopped
 
+  cleanup:
+    image: enderchest-app
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      MAINTENANCE_TOKEN: ${MAINTENANCE_TOKEN:-}
+    command: ["node", "/app/scripts/cleanup.mjs"]
+    depends_on:
+      app:
+        condition: service_healthy
+
 volumes:
   enderchest_postgres_data:
   enderchest_garage_meta:

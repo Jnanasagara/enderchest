@@ -1,6 +1,6 @@
 import { getSessionUser } from "@/app/lib/auth/session";
 import { requireCsrf } from "@/app/lib/auth/csrf";
-import { pool } from "@/app/lib/db/pool";
+import { storageTransaction } from "@/app/lib/storage/transaction";
 import { readJsonBody } from "@/app/lib/http/request";
 import { hasPostgresCode } from "@/app/lib/db/errors";
 import { logError } from "@/app/lib/http/logging";
@@ -21,13 +21,15 @@ export async function PATCH(req: Request, { params }: Context) {
     return Response.json({ error: "Invalid file update" }, { status: 400 });
   }
   try {
+    return await storageTransaction(userId, async client => {
     if (folderId) {
-      const folder = await pool.query("SELECT id FROM folders WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL", [folderId, userId]);
+      const folder = await client.query("SELECT id FROM folders WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL", [folderId, userId]);
       if (!folder.rowCount) return Response.json({ error: "Destination not found" }, { status: 404 });
     }
-    const result = await pool.query("UPDATE files SET name = COALESCE($1, name), folder_id = COALESCE($2, folder_id) WHERE id = $3 AND owner_id = $4 AND deleted_at IS NULL RETURNING id", [name?.trim() ?? null, folderId ?? null, id, userId]);
+    const result = await client.query("UPDATE files SET name = COALESCE($1, name), folder_id = COALESCE($2, folder_id) WHERE id = $3 AND owner_id = $4 AND deleted_at IS NULL RETURNING id", [name?.trim() ?? null, folderId ?? null, id, userId]);
     if (!result.rowCount) return Response.json({ error: "File not found" }, { status: 404 });
     return Response.json({ success: true });
+    });
   } catch (error) {
     if (hasPostgresCode(error, "23505")) return Response.json({ error: "A file with that name already exists" }, { status: 409 });
     logError("files.update.failed", { error: String(error) });
@@ -43,9 +45,11 @@ export async function DELETE(req: Request, { params }: Context) {
   const { id } = await params;
   if (!isUuid(id)) return Response.json({ error: "Invalid file" }, { status: 400 });
   try {
-    const result = await pool.query("UPDATE files SET deleted_at = NOW() WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL RETURNING id", [id, userId]);
+    return await storageTransaction(userId, async client => {
+    const result = await client.query("UPDATE files SET deleted_at = clock_timestamp() WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL RETURNING id", [id, userId]);
     if (!result.rowCount) return Response.json({ error: "File not found" }, { status: 404 });
     return Response.json({ success: true });
+    });
   } catch (error) {
     logError("files.delete.failed", { error: String(error) });
     return Response.json({ error: "Delete failed" }, { status: 500 });

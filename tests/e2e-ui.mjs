@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { chromium } from "playwright-core";
 
 const base = process.env.E2E_BASE_URL ?? "http://localhost:3002";
-if (!/^http:\/\/localhost:3002\/?$/.test(base)) throw new Error("UI tests must target the isolated recovery stack on localhost:3002");
+if (!/^http:\/\/localhost:3002\/?$/.test(base) && !(process.env.E2E_ISOLATED === "yes" && /^http:\/\/localhost:3004\/?$/.test(base))) throw new Error("UI tests must target an isolated recovery or audit stack");
 const email = process.env.TEST_ADMIN_EMAIL;
 const password = process.env.TEST_ADMIN_PASSWORD;
 if (!email || !password) throw new Error("TEST_ADMIN_EMAIL and TEST_ADMIN_PASSWORD are required");
@@ -52,8 +52,8 @@ try {
 
   const suffix = randomUUID().slice(0, 8);
   const folder = `UI test ${suffix}`;
-  const filename = `sample-${suffix}.txt`;
-  const renamed = `renamed-${suffix}.txt`;
+  const filename = `sample-${suffix}-café-中文.txt`;
+  const renamed = `renamed-${suffix}-😀.txt`;
   const contents = `EnderChest browser test ${suffix}\n`;
   await admin.getByRole("button", { name: "New folder" }).click();
   await admin.getByRole("dialog", { name: "create" }).getByRole("textbox", { name: "Name" }).fill(folder);

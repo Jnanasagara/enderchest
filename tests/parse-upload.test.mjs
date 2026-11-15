@@ -41,3 +41,15 @@ test("rejects extra file parts", async () => {
   const request = new Request("http://localhost/api/upload", { method: "POST", body: form });
   await assert.rejects(() => parseUpload(request, 1024), /Invalid upload/);
 });
+
+test("preserves UTF-8 multipart filenames", async () => {
+  for (const name of ["café.txt", "中文.txt", "हिन्दी.txt", "😀.txt"]) {
+    const staged = await parseUpload(uploadRequest(name, "hello"), 1024);
+    try { assert.equal(staged.name, name); } finally { await staged.cleanup(); }
+  }
+});
+
+test("rejects malformed destination UUIDs during staging", async () => {
+  const form = new FormData(); form.set("folderId", "not-a-folder-id"); form.set("file", new File(["contents"], "hello.txt"));
+  await assert.rejects(() => parseUpload(new Request("http://localhost/upload", { method: "POST", body: form }), 1024), /folder|upload/i);
+});

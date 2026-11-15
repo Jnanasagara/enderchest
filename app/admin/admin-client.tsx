@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, Check, Copy, HardDrive, RefreshCw, Search, Server, Settings2, Trash2, UserPlus, Users, X } from "lucide-react";
 import { api, formatBytes } from "@/app/lib/client-api";
@@ -29,23 +29,27 @@ export default function AdminClient({ publicAppUrl }: { publicAppUrl: string | n
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [hostRefresh, setHostRefresh] = useState(0);
+  const readVersion = useRef(0);
+  const activeTab = useRef<Tab>("users");
 
   const load = useCallback(async (current: Tab) => {
+    const version = ++readVersion.current;
     try {
-      if (current === "users") setUsers(await api<User[]>("/api/admin/users"));
-      if (current === "invites") setInvites(await api<Invite[]>("/api/admin/invite"));
-      if (current === "quotas") { const rows = await api<Quota[]>("/api/admin/quotas"); setQuotas(rows); setQuotaDrafts(Object.fromEntries(rows.map(q => [q.user_id, String(Number(q.allocated_bytes) / 1024 ** 3)]))); }
-      if (current === "audit") setAudit(await api<Audit[]>("/api/admin/audit?limit=500"));
-    } catch (err) { setError(err instanceof Error ? err.message : "Could not load data"); }
+      if (current === "users") { const rows = await api<User[]>("/api/admin/users"); if (version === readVersion.current) setUsers(rows); }
+      if (current === "invites") { const rows = await api<Invite[]>("/api/admin/invite"); if (version === readVersion.current) setInvites(rows); }
+      if (current === "quotas") { const rows = await api<Quota[]>("/api/admin/quotas"); if (version === readVersion.current) { setQuotas(rows); setQuotaDrafts(Object.fromEntries(rows.map(q => [q.user_id, String(Number(q.allocated_bytes) / 1024 ** 3)]))); } }
+      if (current === "audit") { const rows = await api<Audit[]>("/api/admin/audit?limit=500"); if (version === readVersion.current) setAudit(rows); }
+    } catch (err) { if (version === readVersion.current) setError(err instanceof Error ? err.message : "Could not load data"); }
   }, []);
-  useEffect(() => { void load(tab); }, [tab, load]);
+  useEffect(() => { const timer = setTimeout(() => void load(tab), 0); return () => clearTimeout(timer); }, [tab, load]);
   const displayedUsers = useMemo(() => users.filter(u => u.email.toLowerCase().includes(filter.toLowerCase())), [users, filter]);
   const displayedInvites = useMemo(() => invites.filter(i => i.token.toLowerCase().includes(filter.toLowerCase())), [invites, filter]);
   const displayedQuotas = useMemo(() => quotas.filter(q => q.email.toLowerCase().includes(filter.toLowerCase())), [quotas, filter]);
   const displayedAudit = useMemo(() => audit.filter(a => `${a.action} ${a.entity_type} ${a.actor_user_id ?? ""}`.toLowerCase().includes(filter.toLowerCase())), [audit, filter]);
   async function action(task: () => Promise<unknown>, success: string) {
+    ++readVersion.current;
     setBusy(true); setError(""); setNotice("");
-    try { await task(); setNotice(success); await load(tab); }
+    try { await task(); setNotice(success); await load(activeTab.current); }
     catch (err) { setError(err instanceof Error ? err.message : "Action failed"); }
     finally { setBusy(false); }
   }
@@ -53,10 +57,10 @@ export default function AdminClient({ publicAppUrl }: { publicAppUrl: string | n
   function copyInvite(invite: Invite) { const value = publicAppUrl ? invitationUrl(publicAppUrl, invite.token) : invite.token; void navigator.clipboard.writeText(value).then(() => setNotice(publicAppUrl ? "Invitation link copied" : "Invitation code copied")).catch(() => setError("Could not copy invitation")); }
   function updateUser(user: User, field: "status" | "role") { const next = field === "status" ? { status: user.status === "active" ? "disabled" : "active" } : { isAdmin: !user.is_admin }; void action(() => api("/api/admin/users", { method: "PATCH", body: JSON.stringify({ userIdToUpdate: user.id, ...next }) }), "User updated"); }
   function deleteUser(user: User) { if (!confirm(`Delete ${user.email} and all their files permanently?`)) return; void action(() => api("/api/admin/users", { method: "DELETE", body: JSON.stringify({ userIdToDelete: user.id }) }), "User deleted"); }
-  function updateQuota(quota: Quota) { const gb = Number(quotaDrafts[quota.user_id]); const bytes = Math.round(gb * 1024 ** 3); if (!Number.isSafeInteger(bytes) || bytes < 0) { setError("Enter a valid quota in GB"); return; } void action(() => api("/api/admin/quotas", { method: "PATCH", body: JSON.stringify({ userId: quota.user_id, allocatedBytes: bytes }) }), "Quota updated"); }
+  function updateQuota(quota: Quota) { const value = quotaDrafts[quota.user_id]; if (!value?.trim()) { setError("Enter a valid quota in GB"); return; } const gb = Number(value); const bytes = Math.round(gb * 1024 ** 3); if (!Number.isSafeInteger(bytes) || bytes < 0) { setError("Enter a valid quota in GB"); return; } void action(() => api("/api/admin/quotas", { method: "PATCH", body: JSON.stringify({ userId: quota.user_id, allocatedBytes: bytes }) }), "Quota updated"); }
   const tabs: { id: Tab; label: string }[] = [{ id: "users", label: "Users" }, { id: "invites", label: "Invitations" }, { id: "quotas", label: "Storage limits" }, { id: "audit", label: "Activity" }, { id: "host", label: "Host" }];
 
-  return <div className="admin-app"><aside className="admin-sidebar"><Link className="brand" href="/"><img className="brand-mark" src="/enderchest-mark.png" alt="" width={30} height={30}/><span>EnderChest</span></Link><div className="admin-side-label">Administration</div><nav className="side-nav" aria-label="Administration">{tabs.map(t => <button key={t.id} className={tab === t.id ? "active" : ""} onClick={() => { setTab(t.id); setFilter(""); }}>{t.id === "users" ? <Users size={18}/> : t.id === "invites" ? <UserPlus size={18}/> : t.id === "quotas" ? <HardDrive size={18}/> : t.id === "host" ? <Server size={18}/> : <Settings2 size={18}/>} {t.label}</button>)}</nav><Link className="admin-back" href="/"><ArrowLeft size={17}/> Back to files</Link></aside>
+  return <div className="admin-app"><aside className="admin-sidebar"><Link className="brand" href="/"><img className="brand-mark" src="/enderchest-mark.png" alt="" width={30} height={30}/><span>EnderChest</span></Link><div className="admin-side-label">Administration</div><nav className="side-nav" aria-label="Administration">{tabs.map(t => <button key={t.id} className={tab === t.id ? "active" : ""} onClick={() => { activeTab.current = t.id; ++readVersion.current; setTab(t.id); setFilter(""); }}>{t.id === "users" ? <Users size={18}/> : t.id === "invites" ? <UserPlus size={18}/> : t.id === "quotas" ? <HardDrive size={18}/> : t.id === "host" ? <Server size={18}/> : <Settings2 size={18}/>} {t.label}</button>)}</nav><Link className="admin-back" href="/"><ArrowLeft size={17}/> Back to files</Link></aside>
     <div className="admin-main"><header className="admin-top"><span>Administration</span><div className="top-actions"><ThemeToggle/><button className="icon-button" title="Refresh" onClick={() => tab === "host" ? setHostRefresh(value => value + 1) : void load(tab)}><RefreshCw size={18}/></button></div></header><main className="admin-content"><div className="admin-heading"><div><h1>{tabs.find(t => t.id === tab)?.label}</h1><p>{tab === "users" ? "Manage who can access this server." : tab === "invites" ? "Invite people to create an account." : tab === "quotas" ? "Set how much storage each user can use." : tab === "audit" ? "Recent administrative activity." : "Keep an eye on this EnderChest instance."}</p></div>{tab === "invites" && <div className="admin-create"><label>Expires in <input type="number" min="1" max="720" value={hours} onChange={e => setHours(e.target.value)}/> hours</label><button className="primary-button" onClick={createInvite} disabled={busy}><UserPlus size={17}/> New invitation</button></div>}</div>
       {error && <div className="alert error" role="alert"><span>{error}</span><button title="Dismiss" onClick={() => setError("")}><X size={16}/></button></div>}{notice && <div className="alert success" role="status"><Check size={16}/><span>{notice}</span><button title="Dismiss" onClick={() => setNotice("")}><X size={16}/></button></div>}
       {tab === "invites" && <p className="admin-instance-url">{publicAppUrl ? <>Invitation address: <a href={publicAppUrl} target="_blank" rel="noopener noreferrer">{publicAppUrl}</a></> : "Local-only setup. Copy an invitation code for local registration; configure a public HTTPS address for remote links."}</p>}

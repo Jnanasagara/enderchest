@@ -67,8 +67,10 @@ test("storage lifecycle and quota", async () => {
       const signedDownload = await fetch(signed.data.url);
       assert.equal(signedDownload.status, 200);
       assert.equal(await signedDownload.text(), "hello");
-      const preflight = await fetch(signed.data.url, { method: "OPTIONS", headers: { Origin: "http://localhost:3000", "Access-Control-Request-Method": "GET" } });
-      assert.equal(preflight.headers.get("access-control-allow-origin"), "http://localhost:3000");
+      const origin = new URL(base).origin;
+      const preflight = await fetch(signed.data.url, { method: "OPTIONS", headers: { Origin: origin, "Access-Control-Request-Method": "GET" } });
+      assert.equal(preflight.status, 200);
+      assert.equal(preflight.headers.get("access-control-allow-origin"), origin);
     }
     const html = new FormData();
     html.set("folderId", folderId);

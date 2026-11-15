@@ -2,13 +2,20 @@ export function csrfToken() {
   return document.cookie.split(";").map((item) => item.trim()).find((item) => item.startsWith("csrf="))?.slice(5) ?? "";
 }
 
+export class ApiError extends Error {
+  constructor(message: string, public readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
   if (init.method && init.method !== "GET") headers.set("x-csrf-token", csrfToken());
   const response = await fetch(path, { ...init, headers, credentials: "include", cache: "no-store" });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  if (!response.ok) throw new ApiError(data.error || `Request failed (${response.status})`, response.status);
   return data as T;
 }
 

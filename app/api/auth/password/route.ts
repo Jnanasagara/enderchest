@@ -20,8 +20,30 @@ export async function POST(req: Request) {
   try {
     const user = await pool.query<{ password_hash: string }>("SELECT password_hash FROM users WHERE id = $1", [userId]);
     if (!user.rows[0] || !await verifyPassword(currentPassword, user.rows[0].password_hash)) return Response.json({ error: "Current password is incorrect" }, { status: 403 });
-    await pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [await hashPassword(newPassword), userId]);
-    await deleteUserSessions(userId);
+    const nextHash = await hashPassword(newPassword);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const locked = await client.query<{ password_hash: string; status: string }>(
+        "SELECT password_hash, status FROM users WHERE id = $1 FOR UPDATE", [userId]
+      );
+      if (!locked.rows[0] || locked.rows[0].status !== "active") {
+        await client.query("ROLLBACK");
+        return Response.json({ error: "Unauthorized" }, { status: 401 });
+      }
+      if (locked.rows[0].password_hash !== user.rows[0].password_hash) {
+        await client.query("ROLLBACK");
+        return Response.json({ error: "Current password is incorrect" }, { status: 403 });
+      }
+      await client.query("UPDATE users SET password_hash = $1 WHERE id = $2", [nextHash, userId]);
+      await deleteUserSessions(userId, client);
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
     return Response.json({ success: true });
   } catch (error) {
     logError("password.change.failed", { error: String(error) });

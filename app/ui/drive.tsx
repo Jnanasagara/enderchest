@@ -3,17 +3,18 @@
 import { ChangeEvent, DragEvent, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { api, csrfToken, formatBytes } from "@/app/lib/client-api";
+import { api, ApiError, csrfToken, formatBytes } from "@/app/lib/client-api";
 import ThemeToggle from "@/app/ui/theme-toggle";
-import { ArrowLeft, ArrowUp, Check, ChevronRight, Clock3, Download, File, FileImage, FileText, Folder, FolderPlus, HardDrive, LogOut, Menu, MoreHorizontal, RefreshCw, Search, Settings2, Trash2, Upload, X } from "lucide-react";
+import { ArrowLeft, ArrowUp, Check, ChevronRight, Clock3, Download, File, FileImage, FileText, Folder, FolderPlus, LogOut, Menu, MoreHorizontal, RefreshCw, Search, Settings2, Trash2, Upload, X } from "lucide-react";
 
 type Folder = { id: string; name: string; parent_id?: string; updated_at?: string; deleted_at?: string };
 type DriveFile = { id: string; name: string; size: number; mimeType?: string; mime_type?: string; updatedAt?: string; updated_at?: string; folder_id?: string; deleted_at?: string; downloadUrl?: string };
 type FolderList = { path: Folder[]; folders: Folder[]; files: DriveFile[] };
-type Library = { quota: { allocated_bytes: string; used_bytes: string }; folders: Folder[]; files: DriveFile[] };
+type Library = { quota: { allocated_bytes: string; used_bytes: string }; folders: Folder[]; files: DriveFile[]; pagination?: { hasMore: boolean; nextCursor: string | null } };
 type TreeFolder = Folder & { parent_id: string | null };
 type Item = { kind: "file" | "folder"; id: string; name: string; file?: DriveFile; folder?: Folder };
 type Modal = { type: "create" | "rename" | "move" | "copy" | "preview" | "delete" | "purge"; item?: Item } | null;
+type DriveNavigation = { view: "drive" | "recent" | "trash"; rootId: string; folderId: string; search: string; searchCursor: string; previousSearchCursors: string[] };
 
 function date(value?: string) { return value ? new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric" }).format(new Date(value)) : "--"; }
 function fileIcon(file: DriveFile) { const mime = file.mimeType || file.mime_type || ""; return mime.startsWith("image/") ? FileImage : mime === "application/pdf" || mime.startsWith("text/") ? FileText : File; }
@@ -23,16 +24,16 @@ export default function Drive() {
   const router = useRouter();
   const fileInput = useRef<HTMLInputElement>(null);
   const refreshId = useRef(0);
-  const [view, setView] = useState<"drive" | "recent" | "trash">("drive");
-  const [rootId, setRootId] = useState("");
-  const [folderId, setFolderId] = useState("");
+  const [navigation, setNavigation] = useState<DriveNavigation>({ view: "drive", rootId: "", folderId: "", search: "", searchCursor: "", previousSearchCursors: [] });
+  const currentNavigation = useRef(navigation);
+  const currentFolderPath = useRef<{ id: string; path: Folder[] }>({ id: "", path: [] });
+  const { view, rootId, folderId, search } = navigation;
   const [listing, setListing] = useState<FolderList>({ path: [], folders: [], files: [] });
   const [library, setLibrary] = useState<Library>({ quota: { allocated_bytes: "0", used_bytes: "0" }, folders: [], files: [] });
   const [trash, setTrash] = useState<{ folders: Folder[]; files: DriveFile[] }>({ folders: [], files: [] });
   const [tree, setTree] = useState<TreeFolder[]>([]);
   const [email, setEmail] = useState("");
   const [admin, setAdmin] = useState(false);
-  const [search, setSearch] = useState("");
   const [modal, setModal] = useState<Modal>(null);
   const [draft, setDraft] = useState("");
   const [destination, setDestination] = useState("");
@@ -45,35 +46,75 @@ export default function Drive() {
   const [progress, setProgress] = useState<number | null>(null);
   const [sort, setSort] = useState<"name" | "date" | "size">("name");
 
-  const refresh = useCallback(async (currentFolder: string, currentView: string, query = "") => {
-    const requestId = ++refreshId.current;
-    try {
-      const [nextLibrary, nextListing, nextTrash] = await Promise.all([
-        api<Library>(`/api/library?q=${encodeURIComponent(query)}`),
-        currentFolder ? api<FolderList>(`/api/folders?parentId=${currentFolder}`) : Promise.resolve(null),
-        currentView === "trash" ? api<{ folders: Folder[]; files: DriveFile[] }>("/api/trash") : Promise.resolve(null),
-      ]);
-      if (requestId !== refreshId.current) return;
-      setLibrary(nextLibrary);
-      if (nextListing) setListing(nextListing);
-      if (nextTrash) setTrash(nextTrash);
-    } catch (err) { if (requestId === refreshId.current) setError(err instanceof Error ? err.message : "Could not load files"); }
-    finally { if (requestId === refreshId.current) setLoading(false); }
+  const navigate = useCallback((change: Partial<DriveNavigation>) => {
+    const resetSearchPage = change.search !== undefined || change.view !== undefined || change.folderId !== undefined;
+    const next = { ...currentNavigation.current, ...(resetSearchPage ? { searchCursor: "", previousSearchCursors: [] } : {}), ...change };
+    currentNavigation.current = next;
+    ++refreshId.current;
+    setNavigation(next);
+    setListing({ path: [], folders: [], files: [] });
+    setLibrary(previous => ({ ...previous, folders: [], files: [], pagination: undefined }));
+    setTrash({ folders: [], files: [] });
+    setLoading(true);
+    setError("");
   }, []);
+
+  const refresh = useCallback(async (clearError = true) => {
+    const current = currentNavigation.current;
+    if (!current.folderId) return;
+    const requestId = ++refreshId.current;
+    const isCurrent = () => requestId === refreshId.current && currentNavigation.current === current;
+    const reportError = (err: unknown) => { if (isCurrent()) setError(err instanceof Error ? err.message : "Could not load files"); };
+    setLoading(true);
+    if (clearError) setError("");
+    try {
+      const requests = [api<Library>(`/api/library?q=${encodeURIComponent(current.search)}${current.searchCursor ? `&cursor=${encodeURIComponent(current.searchCursor)}` : ""}`)
+        .then(next => { if (isCurrent()) setLibrary(next); }).catch(reportError)];
+      if (current.view === "trash") {
+        requests.push(api<{ folders: Folder[]; files: DriveFile[] }>("/api/trash")
+          .then(next => { if (isCurrent()) setTrash(next); }).catch(reportError));
+      } else if (current.view === "drive" && !current.search.trim()) {
+        requests.push(api<FolderList>(`/api/folders?parentId=${encodeURIComponent(current.folderId)}`)
+          .then(next => { if (isCurrent()) { currentFolderPath.current = { id: current.folderId, path: next.path }; setListing(next); } })
+          .catch(err => {
+            if (!isCurrent()) return;
+            if (err instanceof ApiError && err.status === 404 && current.folderId !== current.rootId) {
+              setListing({ path: [], folders: [], files: [] });
+              navigate({ folderId: current.rootId, view: "drive", search: "" });
+              setNotice("That folder is no longer available. Showing My files.");
+            } else reportError(err);
+          }));
+      }
+      await Promise.all(requests);
+    } finally { if (isCurrent()) setLoading(false); }
+  }, [navigate]);
 
   useEffect(() => {
     let active = true;
     Promise.all([api<{ user: { email: string; is_admin: boolean } | null }>("/api/auth/me"), api<Folder>("/api/folders/root")])
-      .then(([me, root]) => { if (!active) return; if (!me.user) { router.push("/login"); return; } setEmail(me.user.email); setAdmin(me.user.is_admin); setRootId(root.id); setFolderId(root.id); })
+      .then(([me, root]) => { if (!active) return; if (!me.user) { router.push("/login"); return; } setEmail(me.user.email); setAdmin(me.user.is_admin); navigate({ rootId: root.id, folderId: root.id }); })
       .catch(err => { if (active) setError(err instanceof Error ? err.message : "Could not open drive"); });
     return () => { active = false; };
-  }, [router]);
+  }, [router, navigate]);
 
-  useEffect(() => { if (folderId) void refresh(folderId, view, search); }, [folderId, view, search, refresh]);
+  useEffect(() => {
+    const counter = refreshId;
+    const timer = setTimeout(() => { if (navigation.folderId) void refresh(); }, 0);
+    return () => { clearTimeout(timer); ++counter.current; };
+  }, [navigation, refresh]);
 
-  async function mutate(action: () => Promise<unknown>, message: string) {
+  async function mutate(action: () => Promise<unknown>, message: string, removedFolder?: string) {
     setBusy(true); setError(""); setNotice("");
-    try { await action(); setModal(null); setNotice(message); await refresh(folderId, view, search); }
+    try {
+      await action();
+      const current = currentNavigation.current;
+      const removedCurrentFolder = removedFolder && current.folderId !== current.rootId && (removedFolder === current.folderId || (currentFolderPath.current.id === current.folderId && currentFolderPath.current.path.some(part => part.id === removedFolder)));
+      if (removedCurrentFolder) {
+        navigate({ folderId: current.rootId, view: "drive", search: "" });
+      }
+      setModal(null); setNotice(message);
+      if (!removedCurrentFolder) await refresh();
+    }
     catch (err) { setError(err instanceof Error ? err.message : "Action failed"); }
     finally { setBusy(false); }
   }
@@ -105,14 +146,14 @@ export default function Drive() {
       }
       setNotice(`${uploaded} file${uploaded === 1 ? "" : "s"} uploaded`);
     } catch (err) { setError(`${uploaded} uploaded. ${err instanceof Error ? err.message : "Upload failed"}`); }
-    finally { setBusy(false); setProgress(null); await refresh(folderId, view, search); if (fileInput.current) fileInput.current.value = ""; }
+    finally { setBusy(false); setProgress(null); await refresh(false); if (fileInput.current) fileInput.current.value = ""; }
   }
 
-  function switchView(next: typeof view) { setView(next); setSearch(""); setMobileNav(false); setError(""); }
-  function openFolder(id: string) { setView("drive"); setSearch(""); setFolderId(id); }
+  function switchView(next: typeof view) { navigate({ view: next, search: "", ...(next === "drive" ? { folderId: rootId } : {}) }); setMobileNav(false); }
+  function openFolder(id: string) { navigate({ view: "drive", search: "", folderId: id }); }
   function openModal(type: NonNullable<Modal>["type"], item?: Item) { setModal({ type, item }); setDraft(type === "copy" ? `Copy of ${item?.name ?? ""}` : item?.name ?? ""); setDestination(folderId); setError(""); if (type === "move" || type === "copy") void api<TreeFolder[]>("/api/folder-tree").then(setTree).catch(err => setError(String(err))); }
   function itemUrl(item: Item) { return item.kind === "file" ? `/api/files/${item.id}` : `/api/folders/${item.id}`; }
-  function download(file: DriveFile) { window.location.href = `/api/files/${file.id}/download`; }
+  function download(file: DriveFile) { const link = document.createElement("a"); link.href = `/api/files/${file.id}/download`; link.download = file.name; link.click(); }
   function submitModal() {
     if (!modal) return;
     const item = modal.item;
@@ -121,7 +162,7 @@ export default function Drive() {
     if (modal.type === "rename") return void mutate(() => api(itemUrl(item), { method: "PATCH", body: JSON.stringify({ name: draft }) }), "Renamed");
     if (modal.type === "move") return void mutate(() => api(itemUrl(item), { method: "PATCH", body: JSON.stringify(item.kind === "file" ? { folderId: destination } : { parentId: destination }) }), "Moved");
     if (modal.type === "copy" && item.kind === "file") return void mutate(() => api(`/api/files/${item.id}/copy`, { method: "POST", body: JSON.stringify({ name: draft, folderId: destination }) }), "File copied");
-    if (modal.type === "delete") return void mutate(() => api(itemUrl(item), { method: "DELETE" }), "Moved to trash");
+    if (modal.type === "delete") return void mutate(() => api(itemUrl(item), { method: "DELETE" }), "Moved to trash", item.kind === "folder" ? item.id : undefined);
     if (modal.type === "purge") return void mutate(() => api(`/api/trash/${item.kind}/${item.id}`, { method: "DELETE" }), "Permanently deleted");
   }
   function onDrop(event: DragEvent) { event.preventDefault(); setDragging(false); if (event.dataTransfer.files.length) void uploadFiles(event.dataTransfer.files); }
@@ -153,7 +194,7 @@ export default function Drive() {
       </div>
     </aside>
     <div className="drive-main">
-      <header className="topbar"><button className="icon-button menu-button" title="Open menu" onClick={() => setMobileNav(true)}><Menu size={21}/></button><div className="search-wrap"><Search size={18}/><input aria-label="Search files" placeholder="Search files and folders" value={search} onChange={e => setSearch(e.target.value)} />{search && <button className="icon-button" title="Clear search" onClick={() => setSearch("")}><X size={16}/></button>}</div><div className="top-actions"><ThemeToggle/><button className="icon-button" title="Refresh" onClick={() => void refresh(folderId, view, search)}><RefreshCw size={18}/></button><div className="avatar top-avatar" title={email}>{email[0]?.toUpperCase() || "E"}</div></div></header>
+      <header className="topbar"><button className="icon-button menu-button" title="Open menu" onClick={() => setMobileNav(true)}><Menu size={21}/></button><div className="search-wrap"><Search size={18}/><input aria-label="Search files" placeholder="Search files and folders" value={search} onChange={e => navigate({ search: e.target.value })} />{search && <button className="icon-button" title="Clear search" onClick={() => navigate({ search: "" })}><X size={16}/></button>}</div><div className="top-actions"><ThemeToggle/><button className="icon-button" title="Refresh" onClick={() => void refresh()}><RefreshCw size={18}/></button><div className="avatar top-avatar" title={email}>{email[0]?.toUpperCase() || "E"}</div></div></header>
       <main className="content">
         <div className="content-head"><div><h1>{hasSearch ? "Search results" : view === "drive" ? "My files" : view === "recent" ? "Recent" : "Trash"}</h1>{view === "drive" && !hasSearch && <div className="breadcrumbs">{listing.path.map((part, i) => <span key={part.id}><button onClick={() => openFolder(part.id)}>{i === 0 ? "My files" : part.name}</button>{i < listing.path.length - 1 && <ChevronRight size={15}/>}</span>)}</div>}</div><div className="head-actions">{view === "drive" && !hasSearch && <><button className="secondary-button" onClick={() => openModal("create")}><FolderPlus size={17}/> New folder</button><button className="primary-button" onClick={() => fileInput.current?.click()} disabled={busy}><Upload size={17}/> Upload</button></>}</div></div>
         {error && <div className="alert error" role="alert"><span>{error}</span><button title="Dismiss" onClick={() => setError("")}><X size={16}/></button></div>}
@@ -167,6 +208,11 @@ export default function Drive() {
             {files.map(file => { const Icon = fileIcon(file); const item: Item = { kind: "file", id: file.id, name: file.name, file }; return <div className="file-row" key={file.id}><button className="file-name" onClick={() => view === "trash" ? undefined : previewable(file) ? openModal("preview", item) : download(file)}><span className="file-symbol"><Icon size={19}/></span><span>{file.name}</span></button><span className="row-muted">{date(file.deleted_at || file.updatedAt || file.updated_at)}</span><span className="row-muted">{formatBytes(file.size)}</span><div className="row-actions">{view === "trash" ? <><button className="icon-button" title="Restore file" onClick={() => void mutate(() => api(`/api/trash/file/${file.id}`, { method: "POST" }), "File restored")}><ArrowUp size={18}/></button><button className="icon-button danger" title="Delete permanently" onClick={() => openModal("purge", item)}><Trash2 size={18}/></button></> : <><button className="icon-button" title="Download" onClick={() => download(file)}><Download size={17}/></button><details className="item-menu"><summary title="File actions"><MoreHorizontal size={19}/></summary><div className="popover"><button onClick={() => openModal("rename", item)}>Rename</button><button onClick={() => openModal("move", item)}>Move</button><button onClick={() => openModal("copy", item)}>Make a copy</button><button onClick={() => openModal("delete", item)}>Move to trash</button></div></details></>}</div></div>; })}
           </>}
         </div>
+        {hasSearch && view !== "trash" && <nav className="head-actions" aria-label="Search result pages">
+          <button className="secondary-button" disabled={loading || busy || !navigation.previousSearchCursors.length} onClick={() => navigate({ searchCursor: navigation.previousSearchCursors.at(-1) || "", previousSearchCursors: navigation.previousSearchCursors.slice(0, -1) })}>Previous page</button>
+          <span role="status">Page {navigation.previousSearchCursors.length + 1}{!loading && library.pagination ? ` · ${folders.length} folders and ${files.length} files. ${library.pagination.hasMore ? "More results available." : "End of results."}` : ""}</span>
+          <button className="secondary-button" disabled={loading || busy || !library.pagination?.hasMore || !library.pagination.nextCursor} onClick={() => navigate({ searchCursor: library.pagination!.nextCursor!, previousSearchCursors: [...navigation.previousSearchCursors, navigation.searchCursor] })}>Next page</button>
+        </nav>}
       </main>
     </div>
     <input ref={fileInput} className="visually-hidden" type="file" multiple onChange={onFileChange} />

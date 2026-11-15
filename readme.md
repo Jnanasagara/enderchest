@@ -97,6 +97,10 @@ Password policy defaults to a minimum of 12 characters and requires at least
 three of: lowercase, uppercase, number, symbol. Use `PASSWORD_MIN_LENGTH` and
 `PASSWORD_MAX_LENGTH` to override the length bounds.
 
+New and changed passwords use versioned scrypt hashes and compare the complete
+password. Existing bcrypt hashes remain compatible. Change any legacy password
+longer than 72 UTF-8 bytes to replace bcrypt's historically truncated hash.
+
 Rate limits are enforced on login, registration, and invite creation. Tune the
 limits with:
 
@@ -110,8 +114,10 @@ After login, use the `csrf` cookie value for the `x-csrf-token` header.
 
 Uploads reject payloads larger than `MAX_UPLOAD_BYTES` (default 50 MiB) and
 enforce each user's quota. Files in Trash still count toward storage until
-permanently deleted. A background cleanup task in the production stack removes
-trash older than `TRASH_RETENTION_DAYS` (default 30).
+permanently deleted. A background cleanup task in both local and published stacks
+removes trash older than `TRASH_RETENTION_DAYS` (default 30). Logical deletion and
+a durable object-removal queue commit together. Storage outages leave queued
+bytes to retry, rather than restoring metadata for bytes already removed.
 
 ## Useful Commands
 
@@ -269,8 +275,9 @@ Admin actions are recorded in `audit_logs`. The last admin cannot be suspended,
 demoted, or deleted.
 
 `POST /api/maintenance/cleanup` requires `Authorization: Bearer <MAINTENANCE_TOKEN>`;
-the production Compose stack calls it hourly. Each call removes at most 100 old
-file objects and then empty deleted folders. The token is never exposed to users.
+the Compose cleanup service calls it every minute. Each call logically removes
+at most 100 old files, removes empty deleted folders, and retries up to 100 queued
+object deletions. The token is never exposed to users.
 
 ### Admin API tests
 
@@ -283,16 +290,9 @@ TEST_ADMIN_PASSWORD=replace_me_with_a_long_password \
 npm run test:admin
 ```
 
-With `docker/.env` containing the bootstrap admin credentials, Node 22 can run
-both integration suites without retyping secrets:
-
-```bash
-node --env-file=docker/.env --test tests/admin-api.test.mjs
-node --env-file=docker/.env --test tests/storage-api.test.mjs
-```
-
-For an existing installation whose admin password differs from `docker/.env`,
-run the tests inside the app container with a temporary administrator. The
+Run the tests inside the app container with a temporary administrator. Avoid
+loading guided Compose credentials directly with Node's dotenv parser: Compose
+and Node handle escaped dollar signs differently. The
 runner removes that account afterward:
 
 ```bash

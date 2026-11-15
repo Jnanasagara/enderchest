@@ -11,6 +11,7 @@ $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
 $backupPath = Join-Path $destinationRoot "enderchest-$stamp"
 $compose = @("compose", "--env-file", "docker/.env", "-f", "docker/docker-compose.yml")
 if (Select-String -LiteralPath (Join-Path $root "docker/.env") -Pattern '^ENDER_SETUP_VERSION=1$' -Quiet) {
+  . (Join-Path $PSScriptRoot "guided-environment.ps1")
   $compose += @("-f", "docker/compose.install.yml")
 }
 $appWasRunning = $false
@@ -29,9 +30,15 @@ try {
   $appWasRunning = $running -contains "app"
   if ($appWasRunning) { Invoke-CheckedDocker ($compose + @("stop", "app")) }
   try {
+    $postgres = (& docker @compose ps -q postgres).Trim()
+    if ($LASTEXITCODE -ne 0 -or !$postgres) { throw "PostgreSQL is unavailable for backup" }
     $dumpPath = "/tmp/enderchest-$stamp.dump"
-    Invoke-CheckedDocker ($compose + @("exec", "-T", "postgres", "sh", "-c", "pg_dump --username=`"`$POSTGRES_USER`" --dbname=`"`$POSTGRES_DB`" --format=custom --file=$dumpPath"))
-    Invoke-CheckedDocker @("cp", "enderchest_postgres`:$dumpPath", (Join-Path $backupPath "database.dump"))
+    try {
+      Invoke-CheckedDocker ($compose + @("exec", "-T", "postgres", "sh", "-c", "pg_dump --username=`"`$POSTGRES_USER`" --dbname=`"`$POSTGRES_DB`" --format=custom --file=$dumpPath"))
+      Invoke-CheckedDocker @("cp", "${postgres}:$dumpPath", (Join-Path $backupPath "database.dump"))
+    } finally {
+      Invoke-CheckedDocker ($compose + @("exec", "-T", "postgres", "rm", "-f", $dumpPath))
+    }
     $storagePath = Join-Path $backupPath "storage"
     Invoke-CheckedDocker ($compose + @("run", "--rm", "--no-deps", "--volume", "${storagePath}:/backup", "--entrypoint", "node", "app", "/app/scripts/storage-archive.mjs", "backup", "/backup"))
     $record = @{

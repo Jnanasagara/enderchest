@@ -38,6 +38,7 @@ export const objectStorage = {
   async putObject(key: string, body: Readable, size: number, contentType: string) {
     const { client, bucket } = connection();
     if (size === 0) {
+      body.destroy();
       await client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: new Uint8Array(), ContentType: contentType }));
       return;
     }

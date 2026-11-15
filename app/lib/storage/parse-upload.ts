@@ -33,10 +33,10 @@ export async function parseUpload(req: Request, maxBytes: number): Promise<Stage
   let fileCount = 0;
   let fieldCount = 0;
   try {
-    const parser = busboy({ headers: { "content-type": contentType }, limits: { files: 2, fields: 2, parts: 3, fileSize: maxBytes + 1, fieldSize: 128 } });
+    const parser = busboy({ headers: { "content-type": contentType }, defParamCharset: "utf8", limits: { files: 2, fields: 2, parts: 3, fileSize: maxBytes + 1, fieldSize: 128 } });
     parser.on("file", (field, input, info) => {
       fileCount++;
-      if (field !== "file" || fileCount !== 1) { invalid = "Invalid upload"; input.resume(); return; }
+      if (field !== "file" || fileCount !== 1 || typeof info.filename !== "string") { invalid = "Invalid upload"; input.resume(); return; }
       name = basename(info.filename.replace(/\\/g, "/")).trim();
       mimeType = info.mimeType || mimeType;
       input.on("data", (chunk: Buffer) => { size += chunk.length; hash.update(chunk); });
@@ -52,7 +52,7 @@ export async function parseUpload(req: Request, maxBytes: number): Promise<Stage
     if (fileError) throw fileError;
     if (size > maxBytes) throw new Error("File too large");
     if (invalid) throw new Error(invalid);
-    if (fileCount !== 1 || !name || name.length > 255 || !folderId) throw new Error("A file and folder are required");
+    if (fileCount !== 1 || !name || name.length > 255 || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(folderId)) throw new Error("A file and folder are required");
     return { path, name, folderId, size, mimeType, checksum: hash.digest("hex"), stream: () => createReadStream(path), cleanup: () => unlink(path) };
   } catch (error) {
     await fileTask.catch(() => {});

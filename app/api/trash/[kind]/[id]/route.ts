@@ -1,7 +1,7 @@
 import { getSessionUser } from "@/app/lib/auth/session";
 import { requireCsrf } from "@/app/lib/auth/csrf";
 import { pool } from "@/app/lib/db/pool";
-import { objectStorage } from "@/app/lib/storage/s3";
+import { drainObjectDeletions } from "@/app/lib/storage/object-deletions";
 import { hasPostgresCode } from "@/app/lib/db/errors";
 import { logError } from "@/app/lib/http/logging";
 
@@ -28,7 +28,6 @@ async function handle(req: Request, context: Context, action: "restore" | "purge
         if (!parent.rowCount) { await client.query("ROLLBACK"); return Response.json({ error: "Restore the parent folder first" }, { status: 409 }); }
         await client.query("UPDATE files SET deleted_at = NULL WHERE id = $1", [id]);
       } else {
-        await objectStorage.removeObject(file.object_key);
         await client.query("DELETE FROM files WHERE id = $1", [id]);
         await client.query("UPDATE quotas SET used_bytes = GREATEST(0, used_bytes - $1) WHERE user_id = $2", [file.size_bytes, userId]);
       }
@@ -39,11 +38,10 @@ async function handle(req: Request, context: Context, action: "restore" | "purge
         const parent = await client.query("SELECT id FROM folders WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL", [root.rows[0].parent_id, userId]);
         if (!parent.rowCount) { await client.query("ROLLBACK"); return Response.json({ error: "Restore the parent folder first" }, { status: 409 }); }
         // Only rows trashed with this folder are restored; older deleted children stay in trash.
-        await client.query("WITH RECURSIVE tree AS (SELECT id FROM folders WHERE id = $1 UNION ALL SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id WHERE f.deleted_at = (SELECT deleted_at FROM folders WHERE id = $1)) UPDATE files SET deleted_at = NULL WHERE folder_id IN (SELECT id FROM tree) AND deleted_at = (SELECT deleted_at FROM folders WHERE id = $1)", [id]);
-        await client.query("WITH RECURSIVE tree AS (SELECT id FROM folders WHERE id = $1 UNION ALL SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id WHERE f.deleted_at = (SELECT deleted_at FROM folders WHERE id = $1)) UPDATE folders SET deleted_at = NULL WHERE id IN (SELECT id FROM tree)", [id]);
+        await client.query("WITH RECURSIVE tree AS (SELECT id FROM folders WHERE id = $1 UNION SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id WHERE f.deleted_at = (SELECT deleted_at FROM folders WHERE id = $1)) UPDATE files SET deleted_at = NULL WHERE folder_id IN (SELECT id FROM tree) AND deleted_at = (SELECT deleted_at FROM folders WHERE id = $1)", [id]);
+        await client.query("WITH RECURSIVE tree AS (SELECT id FROM folders WHERE id = $1 UNION SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id WHERE f.deleted_at = (SELECT deleted_at FROM folders WHERE id = $1)) UPDATE folders SET deleted_at = NULL WHERE id IN (SELECT id FROM tree)", [id]);
       } else {
-        const files = await client.query<{ id: string; object_key: string; size_bytes: string }>("WITH RECURSIVE tree AS (SELECT id FROM folders WHERE id = $1 UNION ALL SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id) SELECT id, object_key, size_bytes FROM files WHERE folder_id IN (SELECT id FROM tree) AND owner_id = $2", [id, userId]);
-        for (const file of files.rows) await objectStorage.removeObject(file.object_key);
+        const files = await client.query<{ id: string; object_key: string; size_bytes: string }>("WITH RECURSIVE tree AS (SELECT id FROM folders WHERE id = $1 UNION SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id) SELECT id, object_key, size_bytes FROM files WHERE folder_id IN (SELECT id FROM tree) AND owner_id = $2", [id, userId]);
         await client.query("DELETE FROM files WHERE id = ANY($1::uuid[])", [files.rows.map((file) => file.id)]);
         await client.query("DELETE FROM folders WHERE id = $1", [id]);
         const removedBytes = files.rows.reduce((sum, file) => sum + BigInt(file.size_bytes), BigInt(0));
@@ -51,6 +49,7 @@ async function handle(req: Request, context: Context, action: "restore" | "purge
       }
     }
     await client.query("COMMIT");
+    if (action === "purge") await drainObjectDeletions(100, client);
     return Response.json({ success: true });
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {});

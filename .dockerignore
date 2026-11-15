@@ -3,7 +3,12 @@
 node_modules
 site
 backups
+tmp
+temp
+*.zip
 enderchest-data
+**/objects
+**/enderchest-????????T??????Z
 .env*
 docker/.env*
 docker/.setup-storage-path*

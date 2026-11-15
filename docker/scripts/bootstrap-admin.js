@@ -1,9 +1,8 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 const crypto = require("crypto");
-const bcrypt = require("bcrypt");
 const { Pool } = require("pg");
-
-const SALT_ROUNDS = 12;
+const { pathToFileURL } = require("node:url");
+const path = require("node:path");
 
 function validatePassword(password) {
   if (password.length < 12) {
@@ -51,7 +50,7 @@ async function bootstrapAdmin() {
 
   try {
     const existingAdmins = await client.query(
-      "SELECT id FROM users WHERE is_admin = true LIMIT 1"
+      "SELECT id FROM users WHERE is_admin = true AND status = 'active' LIMIT 1"
     );
 
     if (existingAdmins.rowCount > 0) {
@@ -74,7 +73,8 @@ async function bootstrapAdmin() {
     }
 
     const quota = getDefaultQuotaBytes();
-    const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
+    const { hashPassword } = await import(pathToFileURL(path.resolve("app/lib/auth/password-hash.mjs")).href);
+    const passwordHash = await hashPassword(password);
 
     await client.query("BEGIN");
     transactionStarted = true;

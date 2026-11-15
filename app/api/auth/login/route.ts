@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { query } from "@/app/lib/db";
+import { pool } from "@/app/lib/db/pool";
 import { verifyPassword } from "@/app/lib/auth/password";
 import { createSession, deleteSession } from "@/app/lib/auth/session";
 import { normalizeEmail, isValidEmail } from "@/app/lib/auth/validation";
@@ -89,12 +90,33 @@ export async function POST(req: Request){
             );
         }
 
-        const existingSession = getCookieValue(req, SESSION_COOKIE_NAME);
-        if (existingSession) {
-            await deleteSession(existingSession);
+        // Verify outside the lock, then serialize issuance with password changes.
+        const client = await pool.connect();
+        let sessionId: string;
+        try {
+            await client.query("BEGIN");
+            const locked = await client.query<{ password_hash: string; status: string }>(
+                "SELECT password_hash, status FROM users WHERE id = $1 FOR UPDATE", [user.id]
+            );
+            const current = locked.rows[0];
+            if (!current || current.password_hash !== user.password_hash) {
+                await client.query("ROLLBACK");
+                return NextResponse.json({ error: "Invalid credentials" }, { status: 401 });
+            }
+            if (current.status !== "active") {
+                await client.query("ROLLBACK");
+                return NextResponse.json({ error: "Account inactive" }, { status: 403 });
+            }
+            const existingSession = getCookieValue(req, SESSION_COOKIE_NAME);
+            if (existingSession) await deleteSession(existingSession, client);
+            sessionId = await createSession(user.id, client);
+            await client.query("COMMIT");
+        } catch (error) {
+            await client.query("ROLLBACK");
+            throw error;
+        } finally {
+            client.release();
         }
-
-        const sessionId = await createSession(user.id);
         const csrfToken = createCsrfToken();
 
         const response = NextResponse.json({ success: true });

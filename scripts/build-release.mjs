@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -12,13 +12,14 @@ const destination = path.join(root, "site", "downloads");
 const stage = mkdtempSync(path.join(os.tmpdir(), "enderchest-release-"));
 const packageRoot = path.join(stage, name);
 const files = [".dockerignore", "Dockerfile", "Setup-EnderChest.cmd", "Publish-EnderChest.cmd", "setup.sh", "publish.sh", "package.json", "package-lock.json", "next.config.ts", "tsconfig.json", "postcss.config.mjs", "tailwind.config.ts", "eslint.config.mjs", "global.d.ts", "readme.md"];
-const directories = ["app", "docker", "docs", "migrations", "public", "scripts"];
+const directories = ["app", "docker", "docs", "migrations", "public", "scripts", "tests"];
 
 function allowed(source) {
   const relative = path.relative(root, source).replaceAll("\\", "/");
   const base = path.basename(source);
+  if ((base === "objects" || /^enderchest-\d{8}T\d{6}Z$/.test(base)) && lstatSync(source).isDirectory()) return false;
   if (base.startsWith(".env") || base === ".setup-storage-path" || base.endsWith(".pending")) return false;
-  if (relative.startsWith("scripts/generate-site-art") || relative.startsWith("scripts/build-release")) return false;
+  if (relative.startsWith("scripts/generate-site-art")) return false;
   if (base === "node_modules" || base === ".next" || base === "backups") return false;
   return true;
 }

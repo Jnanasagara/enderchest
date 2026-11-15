@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
 import { query } from "@/app/lib/db";
 import { pool } from "@/app/lib/db/pool";
-import { getSessionUser, deleteUserSessions } from "@/app/lib/auth/session";
+import { getSessionUser } from "@/app/lib/auth/session";
 import { requireCsrf } from "@/app/lib/auth/csrf";
 import { readJsonBody } from "@/app/lib/http/request";
-import { objectStorage } from "@/app/lib/storage/s3";
+import { drainObjectDeletions } from "@/app/lib/storage/object-deletions";
 
 export async function GET() {
   const userId = await getSessionUser();
@@ -80,14 +80,19 @@ export async function PATCH(req: Request) {
   if (status !== undefined && !["active", "disabled"].includes(status)) {
     return NextResponse.json({ error: "Invalid status" }, { status: 400 });
   }
+  if (isAdmin !== undefined && typeof isAdmin !== "boolean") {
+    return NextResponse.json({ error: "Invalid administrator role" }, { status: 400 });
+  }
 
   const client = await pool.connect();
 
   try {
     await client.query("BEGIN");
+    // Serialize changes to the instance-wide active-administrator invariant.
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('enderchest:active-admins'))");
 
     const adminCheck = await client.query<{ is_admin: boolean }>(
-      "SELECT is_admin FROM users WHERE id = $1",
+      "SELECT is_admin FROM users WHERE id = $1 AND status = 'active'",
       [userId]
     );
 
@@ -112,7 +117,7 @@ export async function PATCH(req: Request) {
 
     if (removingAdmin || disablingAdmin) {
       const otherAdmins = await client.query<{ count: string }>(
-        "SELECT COUNT(*)::text AS count FROM users WHERE is_admin = true AND id <> $1",
+        "SELECT COUNT(*)::text AS count FROM users WHERE is_admin = true AND status = 'active' AND id <> $1",
         [userIdToUpdate]
       );
 
@@ -154,11 +159,11 @@ export async function PATCH(req: Request) {
       ]
     );
 
-    await client.query("COMMIT");
-
     if (status === "disabled") {
-      await deleteUserSessions(userIdToUpdate);
+      await client.query("DELETE FROM sessions WHERE user_id = $1", [userIdToUpdate]);
     }
+
+    await client.query("COMMIT");
 
     return NextResponse.json({ success: true });
   } catch (error) {
@@ -199,9 +204,10 @@ export async function DELETE(req: Request) {
 
   try {
     await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('enderchest:active-admins'))");
 
     const adminCheck = await client.query<{ is_admin: boolean }>(
-      "SELECT is_admin FROM users WHERE id = $1",
+      "SELECT is_admin FROM users WHERE id = $1 AND status = 'active'",
       [userId]
     );
 
@@ -222,7 +228,7 @@ export async function DELETE(req: Request) {
 
     if (target.rows[0].is_admin) {
       const otherAdmins = await client.query<{ count: string }>(
-        "SELECT COUNT(*)::text AS count FROM users WHERE is_admin = true AND id <> $1",
+        "SELECT COUNT(*)::text AS count FROM users WHERE is_admin = true AND status = 'active' AND id <> $1",
         [userIdToDelete]
       );
 
@@ -243,14 +249,11 @@ export async function DELETE(req: Request) {
       [userId, userIdToDelete]
     );
 
-    const objects = await client.query<{ object_key: string }>(
-      "SELECT object_key FROM files WHERE owner_id = $1", [userIdToDelete]
-    );
-    for (const object of objects.rows) {
-      await objectStorage.removeObject(object.object_key);
-    }
+    // Match storage writers' lock order before the cascading logical deletion.
+    await client.query("SELECT user_id FROM quotas WHERE user_id = $1 FOR UPDATE", [userIdToDelete]);
     await client.query("DELETE FROM users WHERE id = $1", [userIdToDelete]);
     await client.query("COMMIT");
+    await drainObjectDeletions(100, client);
 
     return NextResponse.json({ success: true });
   } catch (error) {

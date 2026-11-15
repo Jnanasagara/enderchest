@@ -1,1 +1,15 @@
-{"cleanUrls":false}
+{
+  "cleanUrls": false,
+  "redirects": [
+    {
+      "source": "/downloads/EnderChest-0.1.4.zip",
+      "destination": "/downloads/EnderChest-0.1.5.zip",
+      "permanent": false
+    },
+    {
+      "source": "/downloads/EnderChest-0.1.4.tar.gz",
+      "destination": "/downloads/EnderChest-0.1.5.tar.gz",
+      "permanent": false
+    }
+  ]
+}

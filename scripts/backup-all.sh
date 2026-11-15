@@ -14,13 +14,15 @@ backup="$destination/enderchest-$stamp"
 
 compose=(docker compose --env-file docker/.env -f docker/docker-compose.yml)
 if grep -qx 'ENDER_SETUP_VERSION=1' docker/.env; then
+  source scripts/guided-environment.sh
   compose+=(-f docker/compose.install.yml)
 fi
 
 app_was_running=false
 restore_app() {
   if [[ "$app_was_running" == true ]]; then
-    "${compose[@]}" start app || printf 'Could not restart app. Run docker compose start app manually.\n' >&2
+    app_was_running=false
+    "${compose[@]}" start app || { printf 'Could not restart app. Run docker compose start app manually.\n' >&2; return 1; }
   fi
 }
 trap restore_app EXIT
@@ -41,7 +43,6 @@ manifest_hash="$(sha256sum "$backup/storage/manifest.json" | cut -d ' ' -f 1)"
 printf '{"createdUtc":"%s","databaseSha256":"%s","manifestSha256":"%s"}\n' "$stamp" "$database_hash" "$manifest_hash" > "$backup/backup-complete.json"
 
 restore_app
-app_was_running=false
 
 if [[ -n "$copy_to" ]]; then
   mkdir -p -- "$copy_to"

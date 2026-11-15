@@ -7,7 +7,13 @@ root="$PWD"
 command -v docker >/dev/null || { printf 'Docker was not found. Install Docker Engine first: https://docs.docker.com/engine/install/\n' >&2; exit 1; }
 docker compose version >/dev/null 2>&1 || { printf 'Docker Compose v2 is missing: https://docs.docker.com/compose/install/linux/\n' >&2; exit 1; }
 docker info >/dev/null 2>&1 || { printf 'Docker is not running or your user cannot access it. Run docker info, then retry.\n' >&2; exit 1; }
-for key in PUBLIC_APP_URL PUBLIC_LINK_SECRET PUBLIC_MODE DOMAIN S3_PUBLIC_DOMAIN; do unset "$key" || true; done
+for key in PUBLIC_APP_URL PUBLIC_LINK_SECRET PUBLIC_MODE DOMAIN S3_PUBLIC_DOMAIN ENDER_STORAGE_ROOT; do unset "$key" || true; done
+guided=false
+if grep -qx 'ENDER_SETUP_VERSION=1' docker/.env; then
+  guided=true
+  source "$root/scripts/guided-environment.sh"
+  bash "$root/setup.sh" --check-only
+fi
 
 mode="${1:-}"
 if [[ -z "$mode" ]]; then
@@ -46,8 +52,9 @@ esac
 
 docker run --rm --user "$(id -u):$(id -g)" -v "$root:/setup" -w /setup node:22-bookworm node scripts/publish-config.mjs "$mode" "${values[@]}"
 compose=(docker compose --env-file docker/.env --env-file docker/.env.public -f docker/docker-compose.yml)
-if [[ -f docker/.setup-storage-path ]]; then compose+=(-f docker/compose.install.yml); fi
+if [[ "$guided" == true ]]; then compose+=(-f docker/compose.install.yml); fi
 compose+=(-f "$overlay")
 "${compose[@]}" config --quiet
+if [[ "$guided" == true ]]; then bash "$root/setup.sh" --check-only; fi
 "${compose[@]}" up -d --build --wait
 printf 'Public address configured: %s\nTest it from a phone on mobile data before sending invitations.\n' "${public_url:-https://$app_domain}"

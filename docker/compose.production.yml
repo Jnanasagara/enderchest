@@ -23,16 +23,6 @@ services:
     depends_on:
       app:
         condition: service_healthy
-  cleanup:
-    image: curlimages/curl:8.16.0
-    restart: unless-stopped
-    environment:
-      MAINTENANCE_TOKEN: ${MAINTENANCE_TOKEN}
-    entrypoint: ["sh", "-c"]
-    command: 'while true; do curl -fsS -X POST -H "Authorization: Bearer $$MAINTENANCE_TOKEN" http://app:3000/api/maintenance/cleanup; sleep 3600; done'
-    depends_on:
-      app:
-        condition: service_healthy
 
 volumes:
   caddy_data:
