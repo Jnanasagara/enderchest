@@ -19,8 +19,16 @@
 /tmp
 /temp
 /docker/.env.pending
-/docker/.setup-storage-path
-/docker/.setup-storage-path.pending
+/docker/.setup-storage-path*
+
+# personal notes and local exports (keep docs and site/downloads tracked)
+/*[Ii]nterview*.md
+/*.zip
+/*.tar
+/*.tar.gz
+/*.tgz
+/*.7z
+/*.dump
 
 # next.js
 /.next/

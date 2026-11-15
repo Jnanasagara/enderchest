@@ -1,55 +1,165 @@
+<img src="public/enderchest-mark.png" alt="EnderChest logo" width="64" height="64">
+
 # EnderChest
 
-EnderChest is a self-hosted private cloud storage application. PostgreSQL stores
-metadata and Garage stores uploaded file objects through its S3 API. Users get a browser for uploads,
-folders, search, previews, downloads, recent files, trash, account settings, and
-storage usage. Administrators manage users, invitations, quotas, and activity.
+**Your files, on your own server.**
 
-Each host installs an independent EnderChest server and uses their own public
-domain or tunnel address for remote users. Invitation links lead to that host's
-server; the EnderChest product domain is not involved in routing or storing
-their files. See [Publishing an instance](docs/public-access.md) for DNS,
-HTTPS, and a remote-access check.
+EnderChest turns a computer or server into a private file drive you can open in
+your browser. Upload documents and photos, organize them into folders, and
+invite people you trust to create their own accounts. You choose where the
+files are stored and who can use the server.
 
-The product website at `enderchest.space` is in `site/` and deploys separately
-from every personal instance. It explains EnderChest and offers complete ZIP
-and tar.gz release bundles with the app, Docker files, and setup launchers.
-Run `npm run build:release` before deploying the site. The launchers cannot be
-downloaded and run alone. See `site/README.md` for Vercel or Railway setup;
-the local setup scripts do not deploy the product website.
+[Download EnderChest](https://enderchest.space/#download) · [Installation guide](https://enderchest.space/guide.html) · [Operations guide](docs/operations.md) · [Release notes](docs/releases/0.1.5.md)
 
-For updates, monitoring, backups, and troubleshooting on an installed host, see
-[Operating EnderChest](docs/operations.md).
+## What you can do
 
-## Local Docker Setup
+- Upload files, browse folders, and rename, move, copy or download your files.
+- Search across your files and folders, or find something in Recent.
+- Preview common images, PDFs and plain-text files in the browser.
+- Restore items from Trash before they are permanently removed.
+- Invite users, set their storage limits, and manage accounts as an administrator.
+- Check service health, disk space and local backup status from the admin dashboard.
 
-### Guided first-run setup
+Each installation has its own accounts, database and file storage. The
+EnderChest website provides the downloads and guides; your uploaded files live
+on the machine running your installation.
 
-For a fresh Windows installation, install and start Docker Desktop, then
-double-click `Setup-EnderChest.cmd`. For Ubuntu, Mint, or another Linux host,
-install Docker Engine with the Compose plugin, then run `bash setup.sh` from the
-repository directory. A desktop session opens a local setup page; a headless
-server uses hidden terminal password prompts. Use `bash setup.sh --cli` to force
-terminal setup or `bash setup.sh --web` with an SSH tunnel to port 4400 for a
-remote browser. The setup page binds only to `127.0.0.1` on the host.
+## Before you install
 
-The wizard asks for the first admin email/password and a new or empty storage
-folder, generates the remaining secrets, validates the Docker configuration,
-then builds and starts EnderChest at `http://localhost:3000`. Uploaded file
-bytes live in `<chosen folder>/objects`; PostgreSQL and Garage metadata remain
-in persistent Docker volumes. The setup refuses to overwrite an existing
-manual installation or data volume. Running the launcher again resumes a
-wizard-created installation without recreating its data.
+You will need:
 
-This first-run setup is **local-only**. It does not open firewall ports or make
-HTTP logins available over the internet. To serve family members remotely,
-run `bash publish.sh` on Linux or `Publish-EnderChest.cmd` on Windows. Choose
-Tailscale Funnel, your own HTTPS provider, or your own domain with Caddy. The
-admin UI copies invitation codes locally, and full remote links only after a
-public HTTPS app address is configured. Back up both the database and object
-storage regularly.
+- A **Windows or Linux computer** with enough space for your files and Docker's
+  database/storage metadata.
+- **Docker running on that computer.** Use Docker Desktop on Windows, or Docker
+  Engine with the Compose plugin on Linux.
+- An internet connection for the first image downloads and application build.
+- A new or empty folder for uploaded files.
 
-### Manual setup
+Keep the host computer and Docker running whenever you want to access your
+files. An asleep or powered-off host will be unavailable.
+
+## Get started
+
+Download the complete bundle from [enderchest.space](https://enderchest.space/#download)
+and extract the whole archive. Keep its files together: the setup launcher needs
+the application and Docker files beside it.
+
+### Windows
+
+1. Install Docker Desktop, open it, and wait for its engine to start.
+2. Extract the Windows ZIP and open the extracted EnderChest folder.
+3. Double-click **`Setup-EnderChest.cmd`**.
+
+### Linux
+
+1. Install Docker Engine and the Docker Compose plugin. Check that
+   `docker info` and `docker compose version` work for your user.
+2. Extract the Linux tar.gz bundle and open a terminal in the extracted folder.
+3. Run:
+
+   ```bash
+   bash setup.sh
+   ```
+
+On a desktop, setup opens a local page. A headless server uses terminal prompts
+with hidden password entry. Use `bash setup.sh --cli` to choose terminal setup,
+or `bash setup.sh --web` with an SSH port forward for port 4400 to use a remote
+browser. The web wizard is bound to localhost on the host.
+
+### Finish the setup
+
+The wizard asks for your first **administrator email and password**, then a
+storage folder. Use a password of at least 12 characters with at least three of:
+lowercase letters, uppercase letters, numbers and symbols. Setup generates the
+remaining server secrets for you.
+
+Keep the setup window open while Docker downloads, builds and starts the app.
+The first run can take several minutes. When it reports that EnderChest is ready:
+
+1. Open **[http://localhost:3000](http://localhost:3000)** on the host computer.
+2. Sign in with the administrator account you just created.
+3. Upload a file and try downloading it again.
+
+Keep the extracted installation folder and its saved settings. Running the same
+launcher again resumes a guided installation; it does not create a new account
+or replace its stored data.
+
+## Invite someone or access files remotely
+
+The initial setup is available on the host computer. To make it reachable from
+another device or outside your home, run the publishing launcher:
+
+| Host | Start publishing |
+| --- | --- |
+| Windows | Double-click `Publish-EnderChest.cmd` |
+| Linux | Run `bash publish.sh` from the installation folder |
+
+You can use Tailscale Funnel, an existing HTTPS tunnel/reverse proxy, or your own
+domain with Caddy. The [remote-access guide](docs/public-access.md) explains the
+requirements and how to test the connection from another network.
+
+Once the address works, open **Administration → Invitations** and create an
+invitation. A local installation copies an invitation code; a published
+installation can copy a full registration link. Each invited user signs in with
+their own account and uses a browser to access the server.
+
+`localhost` always means the device you are currently using. Opening
+`localhost:3000` on your phone points at the phone, so use your host's configured
+public HTTPS address for remote access.
+
+## Where your data lives
+
+| Data | Location in a guided installation |
+| --- | --- |
+| Uploaded file contents | `<chosen storage folder>/objects` |
+| Accounts, folders and file records | PostgreSQL's persistent Docker volume |
+| Garage storage metadata | Garage's persistent Docker volume |
+| Private installation settings | `docker/.env` and related setup files |
+
+Garage manages the contents of the `objects` folder. Use the web app to browse
+and manage uploads, and keep the storage folder and Docker volumes intact.
+
+**Back up both the database and file objects together.** The coordinated backup
+scripts briefly pause the app and create a matching backup. Keep another copy
+on a separate disk or machine, and test that you can restore it.
+
+See [backups, recovery and updates](docs/operations.md) for the commands and
+step-by-step instructions. Never run `docker compose down --volumes` on an
+installation containing data you want to keep.
+
+## Useful defaults
+
+| Setting | Default |
+| --- | --- |
+| Maximum size of one upload | 50 MiB |
+| Storage allocation for a new account | 10 GiB |
+| Trash retention | 30 days |
+
+Administrators can change a user's storage allocation in **Administration →
+Storage limits**. Upload size, default allocation and retention are configurable
+in the server settings. Items in Trash continue to use storage until they are
+permanently deleted.
+
+## Need help?
+
+If setup stops, read the error in the setup window, check that Docker is running,
+and rerun the launcher from the same installation folder. The
+[troubleshooting guide](docs/operations.md#troubleshoot) covers busy ports,
+storage permissions, missing drives and interrupted setup.
+
+To report a problem, [open a GitHub issue](https://github.com/Jnanasagara/enderchest/issues)
+with what you tried and the exact error. Keep passwords, tokens and `.env` files
+out of the report.
+
+## Technical reference
+
+The sections below are for manual installations, existing S3 migrations and
+API work. For a guided installation, use the setup/publishing launchers and
+[operations guide](docs/operations.md) so the saved storage and public settings
+stay together.
+
+<details>
+<summary>Manual Docker setup</summary>
 
 Create the local environment file and replace every `replace_me` value:
 
@@ -91,7 +201,10 @@ The local Compose file sets `SESSION_COOKIE_SECURE=false` so Postman can send
 the session cookie over HTTP. Production deployment must set it to `true` and
 serve EnderChest through HTTPS.
 
-## Auth And Security
+</details>
+
+<details>
+<summary>Authentication, security and upload settings</summary>
 
 Password policy defaults to a minimum of 12 characters and requires at least
 three of: lowercase, uppercase, number, symbol. Use `PASSWORD_MIN_LENGTH` and
@@ -118,6 +231,15 @@ permanently deleted. A background cleanup task in both local and published stack
 removes trash older than `TRASH_RETENTION_DAYS` (default 30). Logical deletion and
 a durable object-removal queue commit together. Storage outages leave queued
 bytes to retry, rather than restoring metadata for bytes already removed.
+
+</details>
+
+<details>
+<summary>Compose commands and manual HTTPS deployment</summary>
+
+The base Compose examples below are for manually configured installations.
+For a guided host, use its launchers or include the installation and publishing
+overlays described in the operations guide.
 
 ## Useful Commands
 
@@ -164,7 +286,10 @@ volumes on suitable disks for your server before storing important data.
 The bundled Garage is a single node, so the persistent volumes and off-host
 backups are essential; use a multi-node Garage layout where redundancy is needed.
 
-## Moving Existing Objects To Garage
+</details>
+
+<details>
+<summary>Move existing S3 objects to Garage</summary>
 
 Do not delete or reset the old S3 service or its Docker volume. Back up both the
 database and object bucket, stop writes to the old app, then start Garage with
@@ -192,7 +317,10 @@ requires no conversion.
 For a local signed-download and CORS smoke test, set `S3_ENDPOINT` to
 `http://localhost:3900` in the shell and run `npm run test:s3`.
 
-## Database Foundation
+</details>
+
+<details>
+<summary>Database behavior, backup commands and recovery drills</summary>
 
 The first startup creates an administrator only when no admin account exists.
 Set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` in `docker/.env`
@@ -257,7 +385,10 @@ name for a later drill. The recovered app is available only on
 unhealthy, so a scheduler or monitoring agent can alert on failure. Run it
 periodically and review Docker logs when it fails.
 
-## Admin Management
+</details>
+
+<details>
+<summary>Administrator API reference and integration tests</summary>
 
 Admin APIs require a session cookie and the CSRF header (`x-csrf-token`).
 
@@ -298,3 +429,16 @@ runner removes that account afterward:
 ```bash
 docker compose --env-file docker/.env -f docker/docker-compose.yml exec -T app node tests/run-integration.mjs
 ```
+
+</details>
+
+## Working on EnderChest
+
+The application uses Next.js and React, PostgreSQL for accounts and file
+records, and Garage for S3-compatible object storage. Docker Compose runs the
+services together.
+
+The product website lives in `site/` and deploys separately from personal
+EnderChest servers. If you change the app, run `npm run build:release` before
+publishing new download assets. See [the website README](site/README.md) for
+its deployment instructions.
