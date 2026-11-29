@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { test } from "node:test";
-import { compareVersions, verifyCatalog } from "../updater/releases.mjs";
+import { compareVersions, parseReleasePublicKey, verifyCatalog } from "../updater/releases.mjs";
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 const trustedKeys = { release: publicKey.export({ type: "spki", format: "pem" }) };
@@ -231,4 +231,10 @@ test("compares stable versions numerically without losing precision", () => {
   for (const invalid of ["v1.0.0", "1.0", "1.0.0+meta", "1.0.0\n", "01.0.0", 1]) {
     assert.throws(() => compareVersions(invalid, "1.0.0"));
   }
+});
+
+test("the config key parser accepts a single public Ed25519 PEM and rejects private material", () => {
+  assert.equal(parseReleasePublicKey(trustedKeys.release).asymmetricKeyType, "ed25519");
+  const secret = privateKey.export({ format: "pem", type: "pkcs8" });
+  assert.throws(() => parseReleasePublicKey(trustedKeys.release + secret));
 });

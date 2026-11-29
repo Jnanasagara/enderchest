@@ -1,0 +1,274 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { link, mkdtemp, readFile, rm, readdir, symlink, truncate, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { test } from "node:test";
+import { createController } from "../updater/controller.mjs";
+
+const keys = generateKeyPairSync("ed25519");
+const day = 86400000;
+const hour = 3600000;
+const date = Date.parse("2026-11-22T09:00:00Z");
+const iso = n => new Date(n).toISOString();
+const json = async path => JSON.parse(await readFile(path));
+function release(version, when) {
+  return {version, publishedAt:iso(when), image:"ghcr.io/jnanasagara/enderchest@sha256:"+"a".repeat(64),
+    platforms:["linux/amd64"],minUpdaterVersion:"1.0.0",upgradeFrom:{min:"0.1.5",maxExclusive:version},
+    migrations:[{name:"001_start.sql",sha256:"a".repeat(64)}], objectFormat:"garage-v1",
+    notes:"<b>Release</b>"+"x".repeat(300)};
+}
+const first = release("0.1.6",date);
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(),"ec-controller-"));
+  const paths = Object.fromEntries(["requests","journal","status"].map(k => [k,join(root,k)]));
+  const config = {format:1,installationId:randomUUID(),currentVersion:"0.1.5",updaterVersion:"1.0.0",
+    platform:"linux/amd64",trustedKeys:{release:keys.publicKey.export({format:"pem",type:"spki"})},
+    paths,backupDirectory:"C:\\Backups",source:{catalogUrl:"https://example.invalid/releases",
+      signatureUrl:"https://example.invalid/releases.sig"},engine:{}};
+  const fx = {config,root,now:date,records:[first],calls:[],fetches:0};
+  const engine = {};
+  for (const step of ["preflight","pull","drain","backup","migrate","startCandidate","verify","commit","resume","rollback","reconcile"]) {
+    engine[step] = async job => {
+      fx.calls.push(step);
+      const persisted = await json(join(paths.journal,"state.json"));
+      assert.equal(persisted.activeJob.id,job.id);
+      if (step === "reconcile") {
+        assert.equal(persisted.activeJob.reconciling,true);
+        return fx.proof ?? {action:"continue"};
+      }
+      assert.equal(persisted.activeJob.inFlight,step);
+      if (fx.fail === step) throw Error("PRIVATE_TOKEN and /secret/file");
+      if (step === "backup") return {verified:true,id:"backup-1"};
+      if (step === "migrate") {
+        assert.deepEqual(job.backup,{verified:true,id:"backup-1"});
+        return {appliedMigrations:["001_start.sql"]};
+      }
+    };
+  }
+  const dependencies = {engine,clock:() => fx.now,fetchCatalog:async () => {
+    fx.fetches++;
+    if (fx.offline) throw Error("PRIVATE_TOKEN");
+    const payload = Buffer.from(JSON.stringify({format:1,channel:"stable",releases:fx.records}));
+    return {payload,signature:{keyId:"release",signature:sign(null,payload,keys.privateKey).toString("base64")}};
+  }};
+  fx.open = async () => {fx.controller = await createController(config,dependencies)};
+  fx.restart = async () => {await fx.controller.close();await fx.open()};
+  fx.until = async predicate => {
+    for(let i=0;i<25;i++){
+      const view = await fx.controller.tick();
+      if(predicate(view)) return view;
+    }
+    throw Error("Expected state was never reached");
+  };
+  fx.request = (command="install") => ({command,jobId:randomUUID(),actorUserId:randomUUID(),requestedAt:iso(fx.now),
+    ...(command==="install"?{targetVersion:first.version,statusTokenHash:"b".repeat(64)}:{})});
+  await fx.open();
+  t.after(async () => {await fx.controller.close(); await rm(root,{recursive:true,force:true})});
+  return fx;
+}
+test("competing workers and overlapping ticks cannot execute duplicate approvals", async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.open());
+  const a = f.request(), b = f.request();
+  await f.controller.submit(a);
+  await f.controller.submit(b);
+  await Promise.all([f.controller.tick(),f.controller.tick()]);
+  const result = await f.until(s => s.currentVersion === first.version && !s.activeJob);
+  assert.equal(f.calls.filter(x=>x==="migrate").length,1);
+  assert.equal(result.history.filter(j=>j.phase==="completed").length,1);
+  const id = result.history.find(j=>j.phase==="completed").id;
+  const auth = await json(join(f.config.paths.status,"status-auth.json"));
+  assert.deepEqual(auth[id],[{hash:a.statusTokenHash,expiresAt:iso(f.now+3*day)}]);
+  assert.doesNotMatch(JSON.stringify(result),/bbbbbbbb|actorUserId|trustedKeys|verified|\/secret/);
+  await f.restart();
+  assert.equal((await f.controller.snapshot()).currentVersion,first.version);
+  await f.controller.submit({...a,statusTokenHash:"c".repeat(64)});
+  await f.controller.tick();
+  assert.deepEqual((await json(join(f.config.paths.status,"status-auth.json")))[a.jobId],[{hash:a.statusTokenHash,expiresAt:iso(f.now+3*day)}]);
+});
+test("earliest omitted signed target reaches its deadline, warns all users and survives restart", async t => {
+  const f = await fixture(t);
+  await f.controller.tick();
+  f.now += 6*day;
+  f.records = [release("0.1.7",f.now)];
+  let s = await f.controller.tick();
+  assert.equal(s.availableRelease.version,"0.1.7");
+  assert.ok(s.availableRelease.notes.length <= 256);
+  assert.doesNotMatch(s.availableRelease.notes,/[<>]/);
+  assert.deepEqual(s.automaticRelease,{version:"0.1.6",deadline:iso(date+7*day)});
+  await f.restart();
+  f.now = date+7*day;
+  s = await f.until(s => s.activeJob?.phase==="warning");
+  assert.equal(s.activeJob.trigger,"deadline");
+  assert.equal(s.activeJob.targetVersion,"0.1.6");
+  assert.equal(s.activeJob.warningUntil,iso(f.now+300000));
+  assert.deepEqual(await json(join(f.config.paths.status,"public-notice.json")),{maintenance:false,startsAt:s.activeJob.warningUntil});
+  const id = s.activeJob.id;
+  f.now += 299999;
+  await f.restart();
+  s = await f.controller.tick();
+  assert.equal(s.activeJob.id,id);
+  assert.ok(f.calls.includes("reconcile"));
+  assert.ok(!f.calls.includes("drain"));
+  f.now++;
+  await f.until(s => s.activeJob?.phase==="backup");
+  assert.deepEqual(await json(join(f.config.paths.status,"public-notice.json")),{maintenance:true,startsAt:null});
+  s = await f.until(s => s.currentVersion==="0.1.6" && !s.activeJob);
+  assert.deepEqual(await json(join(f.config.paths.status,"public-notice.json")),{maintenance:false,startsAt:null});
+  assert.equal(s.availableRelease.version,"0.1.7");
+});
+test("offline or changed signed catalog blocks automatic creation, with hourly retry",async t=>{
+  const f = await fixture(t);
+  await f.controller.tick();
+  f.now += 7*day;
+  f.offline=true;
+  let s=await f.controller.tick();
+  assert.equal(s.activeJob,null);
+  assert.equal(s.checkedAt,iso(date));
+  assert.ok(s.lastCheckError);
+  assert.doesNotMatch(s.lastCheckError,/PRIVATE/);
+  const n=f.fetches;
+  f.now+=hour-1;
+  await f.controller.tick();
+  assert.equal(f.fetches,n);
+  f.now++;
+  f.offline=false;
+  f.records=[{...first,notes:"replaced"}];
+  s=await f.controller.tick();
+  assert.equal(s.activeJob,null);
+  assert.ok(s.lastCheckError);
+  f.now+=hour;
+  f.records=[first];
+  s=await f.controller.tick();
+  assert.equal(s.activeJob.trigger,"deadline");
+});
+test("a clock regression exceeding five minutes blocks a deadline even on a fresh check",async t=>{
+  const f=await fixture(t);
+  f.now+=8*day;
+  f.offline=true;
+  await f.controller.tick();
+  await f.restart();
+  f.offline=false;
+  f.now-=300001;
+  await f.controller.submit(f.request("check"));
+  const s=await f.controller.tick();
+  assert.equal(s.checkedAt,iso(f.now));
+  assert.equal(s.activeJob,null);
+  assert.ok(s.lastCheckError);
+});
+test("preflight failure waits one hour even after restart and redacts adapter errors",async t=>{
+  const f=await fixture(t);
+  f.now+=8*day;
+  f.fail="preflight";
+  let s=await f.until(s=>s.history.some(j=>j.phase==="failed"));
+  assert.doesNotMatch(JSON.stringify(s),/PRIVATE_TOKEN|secret\/file/);
+  await f.restart();
+  f.now+=hour-1;
+  s=await f.controller.tick();
+  assert.equal(s.activeJob,null);
+  f.now++;
+  f.fail=null;
+  s=await f.controller.tick();
+  assert.equal(s.activeJob.trigger,"deadline");
+});
+test("ambiguous migration is held through restart, safe reconciliation never repeats migration",async t=>{
+  const f=await fixture(t);
+  await f.controller.submit(f.request());
+  await f.until(s=>s.activeJob?.phase==="migrate");
+  f.fail="migrate";
+  let s=await f.until(s=>s.activeJob?.phase==="recovery-required");
+  assert.equal(f.calls.filter(x=>x==="migrate").length,1);
+  await f.restart();
+  await f.controller.submit(f.request());
+  s=await f.controller.tick();
+  assert.equal(s.activeJob.phase,"recovery-required");
+  assert.equal(f.calls.filter(x=>x==="migrate").length,1);
+});
+test("a restart after mutation uses explicit evidence of completed migration",async t=>{
+  const f=await fixture(t);
+  await f.controller.submit(f.request());
+  await f.until(s=>s.activeJob?.phase==="migrate");
+  await f.controller.close();
+  const path=join(f.config.paths.journal,"state.json");
+  const state=await json(path);
+  state.activeJob.inFlight="migrate";
+  await writeFile(path,JSON.stringify(state));
+  f.proof={action:"completed",step:"migrate",result:{appliedMigrations:["001_start.sql"]}};
+  await f.open();
+  await f.until(s=>s.currentVersion===first.version && !s.activeJob);
+  assert.equal(f.calls.filter(x=>x==="migrate").length,0);
+  assert.ok(f.calls.includes("startCandidate"));
+});
+test("unsigned historic observation cannot authorize an omitted release",async t=>{
+  const f=await fixture(t);
+  await f.controller.tick();
+  await f.controller.close();
+  const dir=join(f.config.paths.journal,"catalogs");
+  const files=await readdir(dir);
+  assert.ok(files.length>0);
+  await writeFile(join(dir,files[0]),"{}");
+  f.records=[];
+  f.now+=8*day;
+  await assert.rejects(f.open());
+  assert.equal(f.calls.length,0);
+});
+
+test("the retained signed catalog archive has a disk budget across restarts", async t => {
+  const f = await fixture(t);
+  await f.controller.close();
+  const interruptedWrite = join(f.config.paths.journal, "catalogs", "." + randomUUID() + ".tmp");
+  await writeFile(interruptedWrite, "");
+  await truncate(interruptedWrite, 64 * 1024 * 1024);
+  await f.open();
+  const view = await f.controller.tick();
+  assert.equal(view.checkedAt, null);
+  assert.ok(view.lastCheckError);
+  assert.deepEqual(await readdir(join(f.config.paths.journal, "catalogs")), [basename(interruptedWrite)]);
+});
+test("a malformed or linked queue entry cannot issue an install or block a valid check",async t=>{
+  const f=await fixture(t);
+  const req=f.request();
+  const secret=join(f.root,"fake-request");
+  await writeFile(secret,JSON.stringify(req));
+  await symlink(secret,join(f.config.paths.requests,req.jobId+".json"));
+  await writeFile(join(f.config.paths.requests,randomUUID()+".json"),"{");
+  await f.controller.submit(f.request("check"));
+  const s=await f.controller.tick();
+  assert.equal(s.activeJob,null);
+  assert.equal(s.checkedAt,iso(f.now));
+  assert.deepEqual(await json(secret),req);
+});
+
+test("a tick leaves a request intact while its publisher still holds the temporary hard link", async t => {
+  const f = await fixture(t);
+  const request = f.request();
+  const pending = join(f.config.paths.requests, request.jobId + ".json");
+  const temporary = join(f.config.paths.requests, "." + randomUUID() + ".tmp");
+  await writeFile(temporary, JSON.stringify(request));
+  await link(temporary, pending);
+  assert.equal((await f.controller.tick()).activeJob, null);
+  await unlink(temporary);
+  assert.equal((await f.controller.tick()).activeJob?.id, request.jobId);
+});
+
+test("watch capabilities are bounded, retain the approver, and never create or retarget jobs",async t=>{
+  const f=await fixture(t);
+  const req=f.request();
+  await f.controller.submit(req);
+  await f.controller.tick();
+  for(let n=1;n<=10;n++){
+    await f.controller.submit({...f.request("check"),command:"watch",targetJobId:req.jobId,
+      statusTokenHash:n.toString(16).padStart(64,"0")});
+  }
+  await f.controller.submit({...f.request("check"),command:"watch",targetJobId:randomUUID(),
+    statusTokenHash:"d".repeat(64)});
+  const s=await f.controller.tick();
+  assert.equal(s.activeJob.id,req.jobId);
+  const auth=await json(join(f.config.paths.status,"status-auth.json"));
+  assert.deepEqual(Object.keys(auth),[req.jobId]);
+  assert.equal(auth[req.jobId].length,8);
+  assert.deepEqual(auth[req.jobId][0],{hash:req.statusTokenHash,expiresAt:iso(f.now+3*day)});
+  assert.equal(new Set(auth[req.jobId].map(grant=>grant.hash)).size,8);
+  assert.doesNotMatch(JSON.stringify(s),/statusTokenHash|targetJobId/);
+});

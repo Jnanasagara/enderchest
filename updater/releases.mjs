@@ -138,7 +138,7 @@ function validateObservedReleases(observedReleases) {
   }
 }
 
-function parseReleasePublicKey(pem) {
+export function parseReleasePublicKey(pem) {
   const match = typeof pem === "string" && PUBLIC_KEY_PEM.exec(pem.trim());
   if (!match) throw new Error("Expected one Ed25519 SPKI public key PEM");
 
