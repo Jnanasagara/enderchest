@@ -85,7 +85,9 @@ test("target migration inventory hashes every image-local SQL file and rejects a
   const { migrationInventory, applyMigrations } = await import("../scripts/apply-migrations.mjs");
   const inventory = await migrationInventory();
   assert.equal(inventory[0].name, "001_initial_schema.sql");
-  assert.equal(inventory.at(-1).name, "009_object_deletions.sql");
+  const { readdir } = await import("node:fs/promises");
+  const names = (await readdir(new URL("../migrations/", import.meta.url))).filter(name => name.endsWith(".sql")).sort();
+  assert.deepEqual(inventory.map(({ name }) => name), names);
   assert.match(inventory[0].sha256, /^[a-f0-9]{64}$/);
   const manifest = structuredClone(inventory);
   manifest[0].sha256 = "0".repeat(64);
@@ -390,4 +392,137 @@ test("interrupted manual backup keeps the controller closed until the same local
   assert.equal(JSON.parse(await readFile(noticePath)).maintenance, false);
   const restarted = await createController(config, dependencies);
   await restarted.close();
+});
+
+test("a removed or substituted object-disk marker blocks pull and all subsequent Docker mutations", async t => {
+  const { readFile, unlink, writeFile, symlink } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { engineFixture } = await import("./fixtures/updater-test-engine.mjs");
+  const fx = await engineFixture(t);
+  const { adapter, calls, controls, root, release, job } = fx;
+  const marker = join(root.objects, ".enderchest-storage-id");
+  const expected = "c".repeat(32);
+  await writeFile(marker, expected + "\n");
+  const engine = adapter();
+  await engine.preflight(job, release);
+  await writeFile(marker, "d".repeat(32));
+  await assert.rejects(engine.pull(job, release), /storage identity/i);
+  assert.equal(await readFile(marker, "utf8"), "d".repeat(32));
+  await unlink(marker);
+  await assert.rejects(engine.pull(job, release), /storage identity/i);
+  await assert.rejects(readFile(marker), { code: "ENOENT" });
+  const outside = join(root.private, "wrong-marker");
+  await writeFile(outside, expected);
+  await symlink(outside, marker);
+  await assert.rejects(engine.pull(job, release), /storage identity/i);
+  await unlink(marker);
+  await writeFile(marker, expected + "\r\n");
+  await engine.pull(job, release);
+  controls.maintenance = true;
+  await writeFile(marker, "d".repeat(32));
+  await assert.rejects(engine.drain(job), /storage identity/i);
+  assert.equal(calls.filter(({ path }) => path === "/images/create").length, 1);
+  assert.ok(!calls.some(({ path }) => /\/(stop|wait)$/.test(path) || path === "/containers/create"));
+});
+
+test("a registered anonymous volume cannot allocate fresh candidate storage", async t => {
+  const { containerFingerprint } = await import("../updater/engine-registration.mjs");
+  const { engineFixture } = await import("./fixtures/updater-test-engine.mjs");
+  const { adapter, calls, config, services, release, job } = await engineFixture(t);
+  const app = services.get("app");
+  app.Config.Volumes = { "/cache": {} };
+  app.Mounts.push({ Type: "volume", Name: "ab".repeat(32), Source: "/daemon/old-cache", Destination: "/cache", RW: true });
+  config.engine.services.app.fingerprint = containerFingerprint(app);
+  await assert.rejects(adapter().preflight(job, release), /mount|volume/i);
+  assert.ok(!calls.some(({ method }) => method === "POST" || method === "DELETE"));
+});
+
+test("a registered app or gateway may not mount the Docker socket directly or through parent directories", async t => {
+  const { containerFingerprint } = await import("../updater/engine-registration.mjs");
+  const { engineFixture } = await import("./fixtures/updater-test-engine.mjs");
+  const { adapter, calls, config, services, release, job } = await engineFixture(t);
+  for (const [role, source] of [["app", "/var/run/docker.sock"], ["gateway", "/var/run"], ["gateway", "/var"]]) {
+    const service = services.get(role);
+    const oldMounts = service.Mounts;
+    const oldInput = service.HostConfig.Mounts;
+    service.Mounts = [...oldMounts, { Type: "bind", Source: source, Destination: "/custom", RW: false }];
+    service.HostConfig.Mounts = [...(oldInput ?? []), { Type: "bind", Source: source, Target: "/custom", ReadOnly: true }];
+    config.engine.services[role].fingerprint = containerFingerprint(service);
+    await assert.rejects(adapter().preflight(job, release), /mount|socket/i);
+    service.Mounts = oldMounts;
+    service.HostConfig.Mounts = oldInput;
+    config.engine.services[role].fingerprint = containerFingerprint(service);
+  }
+  assert.ok(!calls.some(({ method }) => method === "POST" || method === "DELETE"));
+});
+
+test("unstarted or interrupted online effects can be abandoned while the app and cleanup remain registered and running", async t => {
+  const { engineFixture } = await import("./fixtures/updater-test-engine.mjs");
+  const { adapter, calls, services, release, job } = await engineFixture(t);
+  let failed = await adapter().reconcile({ ...job, phase: "preflight", inFlight: "preflight", maintenance: false }, release);
+  assert.deepEqual(failed, { action: "abort-online", step: "preflight" });
+  await adapter().preflight(job, release);
+  failed = await adapter().reconcile({ ...job, phase: "preflight", inFlight: "preflight", maintenance: false }, release);
+  assert.deepEqual(failed, { action: "abort-online", step: "preflight" });
+  failed = await adapter().reconcile({ ...job, phase: "pull", inFlight: "pull", maintenance: false }, release);
+  assert.deepEqual(failed, { action: "abort-online", step: "pull" });
+  await adapter().pull(job, release);
+  assert.deepEqual(await adapter().reconcile({ ...job, phase: "pull", inFlight: "pull", maintenance: false }, release),
+    { action: "completed", step: "pull", result: undefined });
+  services.get("app").State.Running = false;
+  assert.deepEqual(await adapter().reconcile({ ...job, phase: "preflight", inFlight: "preflight", maintenance: false }, release),
+    { action: "recovery" });
+  assert.ok(!calls.some(({ path }) => /\/stop$/.test(path)));
+});
+
+test("image capacity is measured on every registered daemon filesystem, including a separate content store", async t => {
+  const { containerFingerprint } = await import("../updater/engine-registration.mjs");
+  const { engineFixture } = await import("./fixtures/updater-test-engine.mjs");
+  const { statfs } = await import("node:fs/promises");
+  const { adapter, config, controls, calls, services, release, job } = await engineFixture(t);
+  const contentPath = "/dev";
+  const root = await statfs("/", { bigint: true });
+  const small = await statfs(contentPath, { bigint: true });
+  const rootBytes = root.bavail * root.bsize;
+  const contentBytes = small.bavail * small.bsize;
+  assert.ok(rootBytes > contentBytes + 128n * 1024n ** 2n);
+  // The old app's test image yields a pull estimate between these distinct
+  // capacities without depending on the host's tmpfs size.
+  controls.previousImageSize = Number((rootBytes + contentBytes) / 4n);
+  const contentSource = "/daemon/containerd";
+  config.engine.imageStore = {
+    backend: "containerd", dockerRootDir: "/daemon/docker", attestation: "external-config",
+    filesystems: [
+      ...config.engine.imageStore.filesystems,
+      { source: contentSource, target: contentPath, directories: ["shm"] },
+    ],
+  };
+  controls.driver = "overlayfs";
+  controls.containerd = true;
+  const worker = services.get("worker");
+  worker.Mounts.push({ Type: "bind", Source: contentSource, Destination: contentPath, RW: false });
+  worker.HostConfig.Mounts.push({ Type: "bind", Source: contentSource, Target: contentPath, ReadOnly: true });
+  config.engine.services.worker.fingerprint = containerFingerprint(worker);
+  await assert.rejects(adapter().preflight(job, release), /image.*space/i);
+  assert.ok(!calls.some(({ path }) => path === "/images/create" || path.endsWith("/stop")));
+  config.engine.imageStore.filesystems[1].directories = ["missing-containerd-fixture"];
+  await assert.rejects(adapter().preflight(job, release), /image.*structure/i);
+});
+
+
+test("a disk substitution after verified backup prevents the migration container from being created", async t => {
+  const { writeFile } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { engineFixture } = await import("./fixtures/updater-test-engine.mjs");
+  const { adapter, calls, controls, root, release, job } = await engineFixture(t);
+  const engine = adapter();
+  await engine.preflight(job, release);
+  await engine.pull(job, release);
+  controls.maintenance = true;
+  await engine.drain(job);
+  job.backup = await engine.backup(job);
+  await writeFile(join(root.objects, ".enderchest-storage-id"), "0".repeat(32));
+  await assert.rejects(engine.migrate(job, release), /storage identity/i);
+  assert.ok(!calls.some(({ path }) => path === "/containers/create"));
+  assert.equal(controls.migrationStart, 0);
 });

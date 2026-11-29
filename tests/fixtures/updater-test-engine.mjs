@@ -39,10 +39,12 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
   const root = await mkdtemp(join(tmpdir(), "ender-worker-engine-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const paths = {};
-  for (const name of ["journal", "status", "requests", "objects", "backups", "private", "selection"]) {
+  for (const name of ["journal", "status", "requests", "objects", "backups", "private", "selection", "imagefs"]) {
     paths[name] = join(root, name);
     await mkdir(paths[name]);
   }
+  await mkdir(join(paths.imagefs, "containers"));
+  await writeFile(join(paths.objects, ".enderchest-storage-id"), "c".repeat(32) + "\n");
   const gatewaySecret = join(paths.private, "gateway-secret");
   const privateConfig = join(paths.private, "enderchest.env");
   await Promise.all([writeFile(gatewaySecret, "e".repeat(64) + "\n"), writeFile(privateConfig, "fixture=config")]);
@@ -72,11 +74,16 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
   cleanup.HostConfig.Init = true;
   const postgres = services.get("postgres");
   const garage = services.get("garage");
+  const gateway = services.get("gateway");
   const worker = services.get("worker");
   app.Config.Env = [...dbEnv, "POSTGRES_HOST=postgres", "POSTGRES_PORT=5432", ...s3Env,
     "PUBLIC_APP_URL=https://fixture.example"];
-  app.Mounts = [mount(data, "/status/storage", false)];
-  app.HostConfig.Mounts = [{ Type: "bind", Source: data, Target: "/status/storage", ReadOnly: true }];
+  app.Mounts = [
+    mount(data, "/status/storage", false), mount("/daemon/fixture-backups", "/status/backups", false),
+    mount("/daemon/fixture-status", paths.status, false), mount("/daemon/fixture-requests", paths.requests, true),
+  ];
+  const bindConfig = ({ Source, Destination, RW }) => ({ Type: "bind", Source, Target: Destination, ReadOnly: !RW });
+  app.HostConfig.Mounts = app.Mounts.map(bindConfig);
   cleanup.Config.Env = ["ENDER_CLEANUP_ORIGIN=http://gateway:3000", "MAINTENANCE_TOKEN=fixture-secret"];
   cleanup.Config.Cmd = ["node", "/app/scripts/cleanup.mjs"];
   postgres.Config.Env = dbEnv;
@@ -84,27 +91,46 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
   garage.Config.Env = ["GARAGE_DEFAULT_BUCKET=fixture", "GARAGE_DEFAULT_ACCESS_KEY=fixture-access",
     "GARAGE_DEFAULT_SECRET_KEY=fixture-secret"];
   garage.Mounts = [mount(data, "/var/lib/garage/data", true), mount("/daemon/fixture-meta", "/var/lib/garage/meta", true)];
+  const gatewayPrivate = {
+    Type: "volume", Name: "fixture-gateway", Destination: "/var/lib/enderchest/gateway",
+    Source: "/daemon/docker/volumes/fixture-gateway/_data", RW: true,
+  };
+  gateway.Mounts = [
+    mount("/daemon/fixture-status", "/var/lib/enderchest/status", false),
+    mount("/daemon/fixture-private/gateway-secret", "/run/secrets/enderchest-gateway-control", false),
+    gatewayPrivate,
+  ];
+  gateway.HostConfig.Mounts = [
+    ...gateway.Mounts.slice(0, 2).map(bindConfig),
+    { Type: "volume", Source: gatewayPrivate.Name, Target: gatewayPrivate.Destination },
+  ];
   worker.Mounts = [
     mount(data, paths.objects, false), mount("/daemon/fixture-backups", paths.backups, true),
     mount("/daemon/fixture-private", paths.private, false),
+    mount("/var/run/docker.sock", "/var/run/docker.sock", true),
     ...["journal", "status", "requests", "selection"].map(name => mount("/daemon/fixture-" + name, paths[name], true)),
   ];
+  worker.Mounts.push(mount("/daemon/docker", paths.imagefs, false));
+  worker.HostConfig.Mounts = [{ Type: "bind", Source: "/daemon/docker", Target: paths.imagefs, ReadOnly: true }];
   const config = {
     installationId, platform: "linux/amd64", currentVersion: "0.1.5",
     paths: Object.fromEntries(["journal", "status", "requests"].map(name => [name, paths[name]])),
     engine: {
       format: 1, dockerId: "fixture-engine", project, network: { name: network, id: networkId },
-      initialImage: previous, selectionRoot: paths.selection, gatewaySecretFile: gatewaySecret,
+      initialImage: previous,
+      imageStore: { backend: "classic", dockerRootDir: "/daemon/docker", attestation: "docker-info",
+        filesystems: [{ source: "/daemon/docker", target: paths.imagefs, directories: ["containers"] }] },
+      selectionRoot: paths.selection, gatewaySecretFile: gatewaySecret,
       services: Object.fromEntries([...services].map(([role, value]) => [role, {
         name: value.Name.slice(1), fingerprint: containerFingerprint(value), imageId: value.Image,
       }])),
-      backup: { root: paths.backups, storageRoot: paths.objects, configuration: [{ name: "enderchest.env", path: privateConfig }] },
+      backup: { root: paths.backups, storageRoot: paths.objects, storageId: "c".repeat(32), configuration: [{ name: "enderchest.env", path: privateConfig }] },
     },
   };
   const release = { version: "0.1.6", image: target, platforms: ["linux/amd64"], objectFormat: "garage-v1", migrations };
   const job = { id: jobId, previousVersion: "0.1.5", targetVersion: release.version };
   const controls = { maintenance: false, uncertain: false, activeRequests: 0, appHealthy: true, state: [{ ...legacy, sha256: null }],
-    daemon: config.engine.dockerId, size: "1000", freeDatabaseKiB: "1000000", failMigration, targetPin: true, migrationStart: 0 };
+    daemon: config.engine.dockerId, driver: "overlay2", size: "1000", freeDatabaseKiB: "1000000", failMigration, targetPin: true, migrationStart: 0 };
   const calls = [];
   const containers = new Map([...services.values()].map(value => [value.Id, value]));
   const look = value => containers.get(value) ?? [...containers.values()].find(item => item.Name === "/" + value);
@@ -127,8 +153,13 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
     for await (const bytes of req) body.push(bytes);
     const input = body.length ? JSON.parse(Buffer.concat(body).toString()) : undefined;
     calls.push({ method: req.method, path, query: requestUrl.searchParams, input });
-    if (path === "/info") return json(res, { ID: controls.daemon });
+    if (path === "/info") return json(res, { ID: controls.daemon, DockerRootDir: "/daemon/docker",
+      Driver: controls.driver, DriverStatus: controls.containerd ? [["driver-type", "io.containerd.snapshotter.v1"]] : [],
+    });
     if (path === "/version") return json(res, { Os: "linux", Arch: "amd64" });
+    if (path === "/volumes/" + gatewayPrivate.Name) return json(res, {
+      Name: gatewayPrivate.Name, Driver: "local", Mountpoint: gatewayPrivate.Source, Options: null,
+    });
     if (path === "/networks/" + networkId) return json(res, {
       Containers: controls.foreignAlias ? { [foreign.Id]: { Name: "unrelated-fixture" } } : {},
       Id: networkId, Name: network, Scope: "local", Driver: "bridge",
@@ -142,7 +173,7 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
       const ref = path.slice(8, -5);
       if (ref !== previous && (ref !== target || !pulled)) return json(res, {}, 404);
       return json(res, { Id: ref === previous ? previousId : targetId, Os: "linux", Architecture: "amd64",
-        RepoDigests: ref === previous || controls.targetPin ? [ref] : [previous], Size: 1200000,
+        RepoDigests: ref === previous || controls.targetPin ? [ref] : [previous], Size: controls.previousImageSize ?? 1200000,
         Config: { Labels: { "org.opencontainers.image.version": ref === previous ? "0.1.5" : "0.1.6" } },
       });
     }

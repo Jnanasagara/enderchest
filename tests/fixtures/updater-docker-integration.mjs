@@ -118,4 +118,28 @@ test("real PostgreSQL migrates the old ledger with verified checksums and rolls 
   await assert.rejects(applyMigrations({ inventory: await migrationInventory(commitRoot), version, env, root: commitRoot }),
     /transaction|commit/i);
   assert.equal((await client.query("SELECT to_regclass('public.fixture_invalid_commit')")).rows[0].to_regclass, null);
+
+  // A second database in the same disposable cluster reproduces the old
+  // shape with no ledger and with all but the users UUID default installed.
+  await client.query("CREATE DATABASE legacy_shape");
+  const legacyEnv = { ...env, POSTGRES_DB: "legacy_shape" };
+  const legacyClient = new pg.Client({
+    host: env.POSTGRES_HOST, port: Number(port), database: legacyEnv.POSTGRES_DB,
+    password: env.POSTGRES_PASSWORD, user: env.POSTGRES_USER, connectionTimeoutMillis: 2000,
+  });
+  legacyClient.on("error", () => {});
+  await legacyClient.connect();
+  try {
+    for (const index of [0, 1, 2, 4]) await legacyClient.query(await readFile(new URL(files[index], root), "utf8"));
+    await assert.rejects(applyMigrations({ inventory, version, env: legacyEnv }), /legacy.*schema/i);
+    assert.equal((await legacyClient.query("SELECT to_regclass('public.schema_migrations')")).rows[0].to_regclass, null);
+    assert.equal((await legacyClient.query("SELECT count(*)::int AS count FROM pg_namespace WHERE nspname LIKE 'ender_legacy_%'")).rows[0].count, 0);
+    await legacyClient.query(await readFile(new URL(files[3], root), "utf8"));
+    assert.deepEqual(await applyMigrations({ inventory, version, env: legacyEnv }), { version, appliedMigrations: files.slice(5) });
+    assert.deepEqual((await legacyClient.query("SELECT filename AS name, sha256 FROM schema_migrations ORDER BY filename")).rows, inventory);
+    assert.equal((await legacyClient.query("SELECT count(*)::int AS count FROM pg_namespace WHERE nspname LIKE 'ender_legacy_%'")).rows[0].count, 0);
+  } finally {
+    await legacyClient.end();
+  }
+
 });

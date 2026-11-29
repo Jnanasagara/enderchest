@@ -473,13 +473,17 @@ export async function createController(input, { engine, clock = Date.now, fetchC
       job.reconciling = true;
       await save(now);
       let proof;
-      try { proof = structuredClone(await engine.reconcile(structuredClone(job))); } catch { /* Ambiguous. */ }
+      try { proof = structuredClone(await engine.reconcile(structuredClone(job), structuredClone(release))); } catch { /* Ambiguous. */ }
       now = observeClock();
       if (proof?.action === "continue" && job.inFlight === null) {
         job.reconciling = false;
       } else if (proof?.action === "completed" && job.inFlight !== null && proof.step === job.inFlight
         && acceptStepResult(job, proof.step, proof.result, release)) {
         completeStep(job, proof.step, now);
+      } else if (proof?.action === "abort-online" && !job.maintenance && job.inFlight === job.phase
+        && proof.step === job.phase && ["preflight", "pull"].includes(job.phase)
+        && state.currentVersion === job.previousVersion && job.backup === null && job.appliedMigrations.length === 0) {
+        failBeforeMutation(job, now);
       } else if (proof?.action === "rollback" && state.currentVersion === job.previousVersion
         && job.appliedMigrations.length === 0 && job.phase !== "rollback" && job.phase !== "resume") {
         job.rollbackWasMutating = ["migrate", "startCandidate", "verify", "commit"].includes(job.phase);

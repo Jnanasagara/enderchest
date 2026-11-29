@@ -420,3 +420,37 @@ test("watch capabilities are bounded, retain the approver, and never create or r
   assert.equal(new Set(auth[req.jobId].map(grant=>grant.hash)).size,8);
   assert.doesNotMatch(JSON.stringify(s),/statusTokenHash|targetJobId/);
 });
+
+test("verified online abort remains available and schedules a durable bounded retry", async t => {
+  const f = await fixture(t);
+  await f.controller.submit(f.request());
+  const active = await f.controller.tick();
+  assert.equal(active.activeJob.phase, "preflight");
+  await f.controller.close();
+  const journalPath = join(f.config.paths.journal, "state.json");
+  const journal = await json(journalPath);
+  journal.activeJob.inFlight = "preflight";
+  await writeFile(journalPath, JSON.stringify(journal));
+  f.proof = { action: "abort-online", step: "preflight" };
+  await f.open();
+  const result = await f.controller.tick();
+  assert.equal(result.activeJob, null);
+  assert.equal(result.history.at(0).phase, "failed");
+  assert.equal((await json(join(f.config.paths.status, "public-notice.json"))).maintenance, false);
+  assert.equal((await json(journalPath)).retryAfter, f.now + hour);
+});
+
+test("an online-abort proof cannot override a drain interrupted during maintenance", async t => {
+  const f = await fixture(t);
+  await f.controller.submit(f.request());
+  await f.until(s => s.activeJob?.phase === "drain");
+  await f.controller.close();
+  const journalPath = join(f.config.paths.journal, "state.json");
+  const journal = await json(journalPath);
+  journal.activeJob.inFlight = "drain";
+  await writeFile(journalPath, JSON.stringify(journal));
+  f.proof = { action: "abort-online", step: "drain" };
+  await f.open();
+  assert.equal((await f.controller.tick()).activeJob.phase, "recovery-required");
+  assert.equal((await json(join(f.config.paths.status, "public-notice.json"))).maintenance, true);
+});
