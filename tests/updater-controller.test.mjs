@@ -29,7 +29,7 @@ async function fixture(t) {
   const fx = {config,root,now:date,records:[first],calls:[],fetches:0};
   const engine = {};
   for (const step of ["preflight","pull","drain","backup","migrate","startCandidate","verify","commit","resume","rollback","reconcile"]) {
-    engine[step] = async job => {
+    engine[step] = async (job, release) => {
       fx.calls.push(step);
       const persisted = await json(join(paths.journal,"state.json"));
       assert.equal(persisted.activeJob.id,job.id);
@@ -42,7 +42,7 @@ async function fixture(t) {
       if (step === "backup") return {verified:true,id:"backup-1"};
       if (step === "migrate") {
         assert.deepEqual(job.backup,{verified:true,id:"backup-1"});
-        return {appliedMigrations:["001_start.sql"]};
+        return {appliedMigrations:release.migrations.map(migration => migration.name)};
       }
     };
   }
@@ -199,6 +199,96 @@ test("a restart after mutation uses explicit evidence of completed migration",as
   await f.until(s=>s.currentVersion===first.version && !s.activeJob);
   assert.equal(f.calls.filter(x=>x==="migrate").length,0);
   assert.ok(f.calls.includes("startCandidate"));
+});
+
+test("a missing journal cannot reinitialize an installation in maintenance", async t => {
+  const f = await fixture(t);
+  await f.controller.submit(f.request());
+  await f.until(view => view.activeJob?.phase === "migrate");
+  await f.controller.close();
+  const calls = [...f.calls];
+  await unlink(join(f.config.paths.journal, "state.json"));
+  await assert.rejects(f.open(), /journal/i);
+  assert.deepEqual(await json(join(f.config.paths.status, "public-notice.json")), {
+    maintenance: true, startsAt: null,
+  });
+  assert.deepEqual(f.calls, calls);
+});
+
+test("archived release evidence prevents a missing journal from creating a fresh installation", async t => {
+  const f = await fixture(t);
+  await f.controller.tick();
+  await f.controller.close();
+  await unlink(join(f.config.paths.journal, "state.json"));
+  for (const name of await readdir(f.config.paths.status)) await unlink(join(f.config.paths.status, name));
+  await assert.rejects(f.open(), /journal/i);
+  assert.deepEqual(f.calls, []);
+});
+
+test("a migration boundary without verified backup or maintenance fails closed", async t => {
+  const f = await fixture(t);
+  await f.controller.submit(f.request());
+  await f.until(view => view.activeJob?.phase === "migrate");
+  await f.controller.close();
+  const calls = [...f.calls];
+  const path = join(f.config.paths.journal, "state.json");
+  const state = await json(path);
+  const healthy = structuredClone(state.activeJob);
+  for (const invalid of [{backup: null}, {maintenance: false}, {appliedMigrations: ["999_untrusted.sql"]}]) {
+    state.activeJob = {...healthy, ...invalid};
+    await writeFile(path, JSON.stringify(state));
+    await assert.rejects(f.open(), /invalid active updater job/i);
+  }
+  assert.deepEqual(await json(join(f.config.paths.status, "public-notice.json")), {
+    maintenance: true, startsAt: null,
+  });
+  assert.deepEqual(f.calls, calls);
+});
+
+test("a rolled-back automatic target leaves the next eligible signed release due", async t => {
+  const f = await fixture(t);
+  const newest = {...release("0.1.7", date), migrations: []};
+  f.records = [first, newest];
+  f.now += 8 * day;
+  const warning = await f.until(view => view.activeJob?.phase === "warning");
+  assert.equal(warning.activeJob.targetVersion, newest.version);
+  f.fail = "startCandidate";
+  f.proof = {action: "rollback"};
+  f.now += 300000;
+  const rolledBack = await f.until(view => !view.activeJob && view.history[0]?.phase === "rolled-back");
+  assert.equal(rolledBack.availableRelease.version, newest.version);
+  assert.deepEqual(rolledBack.automaticRelease, {version: first.version, deadline: iso(date + 7 * day)});
+  f.fail = null;
+  await f.restart();
+  const next = await f.controller.tick();
+  assert.equal(next.activeJob?.targetVersion, first.version);
+  assert.equal(next.activeJob?.trigger, "deadline");
+});
+
+test("expired capabilities stay pruned after a clock rollback and a restart", async t => {
+  const f = await fixture(t);
+  const request = f.request();
+  await f.controller.submit(request);
+  await f.until(view => view.currentVersion === first.version && !view.activeJob);
+  const watch = {...f.request("check"), command: "watch", targetJobId: request.jobId, statusTokenHash: "d".repeat(64)};
+  await f.controller.submit(watch);
+  await f.controller.tick();
+  const authPath = join(f.config.paths.status, "status-auth.json");
+  assert.equal((await json(authPath))[request.jobId].length, 2);
+
+  f.now += 3 * day + hour;
+  await f.controller.tick();
+  assert.deepEqual(await json(authPath), {});
+  f.now -= 2 * hour;
+  await f.restart();
+  const blockedWatch = {...watch, jobId: randomUUID(), requestedAt: iso(f.now), statusTokenHash: "e".repeat(64)};
+  await f.controller.submit(blockedWatch);
+  await f.controller.tick();
+  assert.deepEqual(await json(authPath), {});
+  const journal = await readFile(join(f.config.paths.journal, "state.json"), "utf8");
+  for (const hash of [request.statusTokenHash, watch.statusTokenHash, blockedWatch.statusTokenHash]) {
+    assert.ok(!journal.includes(hash));
+  }
 });
 test("unsigned historic observation cannot authorize an omitted release",async t=>{
   const f=await fixture(t);

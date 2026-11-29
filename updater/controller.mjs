@@ -5,9 +5,10 @@ import { lstat, mkdir, open, opendir, realpath, unlink } from "node:fs/promises"
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
+import { STEPS, hasSignedMigrations, isVerifiedBackup, validActiveJob, validHistoryJob } from "./job-validation.mjs";
 import { DAY_MS, RETRY_MS, WARNING_MS, selectUpdate, updateDeadline } from "./policy.mjs";
 import { clockMilliseconds, compareVersions, parseUtcTimestamp, verifyCatalog } from "./releases.mjs";
-import { atomicWriteJson, enqueueRequest, isUuid, readJson, readRequest, syncDirectory, validateConfig } from "./state.mjs";
+import { atomicWriteJson, enqueueRequest, readJson, readRequest, syncDirectory, validateConfig } from "./state.mjs";
 
 const MAX_HISTORY = 50;
 const MAX_GRANTS = 8;
@@ -17,12 +18,6 @@ const MAX_STATE_BYTES = 64 * 1024 * 1024;
 const MAX_CATALOG_ARCHIVE_BYTES = 2 * 1024 * 1024;
 const MAX_TOTAL_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const MAX_OBSERVED_RELEASES = 4096;
-const STEPS = Object.freeze({
-  preflight: "pull", pull: "drain", drain: "backup", backup: "migrate",
-  migrate: "startCandidate", startCandidate: "verify", verify: "commit",
-  commit: "resume", rollback: "resume", resume: "completed",
-});
-const JOB_PHASES = new Set([...Object.keys(STEPS), "warning", "recovery-required"]);
 const PUBLIC_FAILURE = "Update prerequisites could not be verified.";
 const SOURCE_FAILURE = "The signed release catalog could not be verified.";
 const SOURCE_LIMIT = "The signed release history has reached its storage limit.";
@@ -78,6 +73,11 @@ async function catalogArchiveSize(directory) {
   return bytes;
 }
 
+async function directoryIsEmpty(directory) {
+  const dir = await opendir(directory);
+  try { return await dir.read() === null; } finally { await dir.close(); }
+}
+
 function newState(config) {
   return {
     format: 1, installationId: config.installationId, currentVersion: config.currentVersion,
@@ -90,13 +90,14 @@ function newState(config) {
 async function loadJournal(path, catalogs, config) {
   let state;
   try { state = await readJson(path, MAX_STATE_BYTES); } catch (error) {
-    if (error.code === "ENOENT") return newState(config);
+    if (error.code === "ENOENT") return null;
     throw error;
   }
   if (state?.format !== 1 || state.installationId !== config.installationId
     || !dictionary(state.observedReleases) || !dictionary(state.catalogEvidence)
     || !dictionary(state.blockedAutomatic) || !dictionary(state.consumed)
     || !Array.isArray(state.history) || state.history.length > MAX_HISTORY
+    || !state.history.every(validHistoryJob) || !Number.isSafeInteger(state.maxClock)
     || [state.checkedAt, state.lastCheckAttempt, state.maxClock, state.retryAfter]
       .some(value => value !== null && !Number.isSafeInteger(value))
     || Object.keys(state.observedReleases).length > MAX_OBSERVED_RELEASES
@@ -119,12 +120,7 @@ async function loadJournal(path, catalogs, config) {
       throw new Error("Invalid signed release provenance");
     }
   }
-  const job = state.activeJob;
-  if (job !== null && (!isUuid(job?.id) || !JOB_PHASES.has(job.phase)
-    || !Object.hasOwn(state.observedReleases, job.targetVersion)
-    || (job.inFlight !== null && !Object.hasOwn(STEPS, job.inFlight))
-    || (job.inFlight !== null && job.phase !== "recovery-required" && job.phase !== job.inFlight)
-    || !Array.isArray(job.appliedMigrations) || typeof job.maintenance !== "boolean")) {
+  if (state.activeJob !== null && !validActiveJob(state.activeJob, state, config)) {
     throw new Error("Invalid active updater job");
   }
   return state;
@@ -141,12 +137,13 @@ function publicJob(job) {
 
 function releaseChoices(state, config, now) {
   const releases = Object.values(state.observedReleases);
+  const eligibleAutomatic = releases.filter(release => !state.blockedAutomatic[release.version]);
   const options = { currentVersion: state.currentVersion, updaterVersion: config.updaterVersion,
     platform: config.platform, now };
   const available = selectUpdate(releases, { ...options, automatic: false });
-  const ready = selectUpdate(releases, { ...options, automatic: true });
+  const ready = selectUpdate(eligibleAutomatic, { ...options, automatic: true });
   // Before any compatible release is due, show the earliest pending deadline.
-  const automatic = ready ?? releases
+  const automatic = ready ?? eligibleAutomatic
     .filter(release => selectUpdate([release], { ...options, automatic: false }))
     .sort((a, b) => parseUtcTimestamp(a.publishedAt) - parseUtcTimestamp(b.publishedAt)
       || compareVersions(b.version, a.version))[0] ?? null;
@@ -185,14 +182,21 @@ function entriesForStatus(state) {
   return state.activeJob ? [state.activeJob, ...state.history] : state.history;
 }
 
-function liveGrants(job, now) {
-  const live = grant => grant && parseUtcTimestamp(grant.expiresAt) > now;
-  return [job.approvalGrant, ...job.watchGrants].filter(live);
+function pruneExpiredGrants(state) {
+  const live = grant => grant && parseUtcTimestamp(grant.expiresAt) > state.maxClock;
+  for (const job of entriesForStatus(state)) {
+    if (!live(job.approvalGrant)) job.approvalGrant = null;
+    job.watchGrants = job.watchGrants.filter(live);
+  }
 }
 
-function makeStatusAuth(state, now) {
+function grantsFor(job) {
+  return job.approvalGrant ? [job.approvalGrant, ...job.watchGrants] : job.watchGrants;
+}
+
+function makeStatusAuth(state) {
   return Object.fromEntries(entriesForStatus(state)
-    .map(job => [job.id, liveGrants(job, now)])
+    .map(job => [job.id, grantsFor(job)])
     .filter(([, grants]) => grants.length));
 }
 
@@ -257,9 +261,8 @@ function makeJob({ id, actorUserId, targetVersion, trigger, previousVersion, now
 
 function grantWatch(state, request, now) {
   const job = entriesForStatus(state).find(entry => entry.id === request.targetJobId);
-  if (!job || liveGrants(job, now).some(grant => grant.hash === request.statusTokenHash)) return;
-  const limit = MAX_GRANTS - Number(Boolean(job.approvalGrant));
-  job.watchGrants = job.watchGrants.filter(grant => parseUtcTimestamp(grant.expiresAt) > now);
+  if (!job || grantsFor(job).some(grant => grant.hash === request.statusTokenHash)) return;
+  const limit = MAX_GRANTS - Number(job.trigger === "administrator");
   job.watchGrants.push({ hash: request.statusTokenHash, expiresAt: iso(now + GRANT_TTL) });
   job.watchGrants = job.watchGrants.slice(-limit);
 }
@@ -277,16 +280,16 @@ function acceptStepResult(job, step, result, release) {
       const encoded = JSON.stringify(result);
       if (!encoded || Buffer.byteLength(encoded) > 256 * 1024) return false;
       const backup = JSON.parse(encoded);
-      if (!dictionary(backup) || backup.verified !== true) return false;
+      if (!isVerifiedBackup(backup)) return false;
       job.backup = backup;
     } catch { return false; }
   }
   if (step === "migrate") {
-    const names = new Set(release.migrations.map(migration => migration.name));
-    if (!Array.isArray(result?.appliedMigrations)
-      || new Set(result.appliedMigrations).size !== result.appliedMigrations.length
-      || !result.appliedMigrations.every(name => names.has(name))) return false;
-    job.appliedMigrations = [...result.appliedMigrations];
+    const reported = result?.appliedMigrations;
+    if (!Array.isArray(reported)) return false;
+    const names = [...reported];
+    if (!hasSignedMigrations(names, release)) return false;
+    job.appliedMigrations = names;
   }
   return true;
 }
@@ -300,12 +303,26 @@ export async function createController(input, { engine, clock = Date.now, fetchC
   const lock = await lockJournal(journal);
   try {
     const catalogs = join(journal, "catalogs");
+    const statePath = join(journal, "state.json");
+    try {
+      if (!(await lstat(catalogs)).isDirectory()) throw new Error("Invalid updater catalog archive");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    let state = await loadJournal(statePath, catalogs, config);
+    if (state === null) {
+      // The bootstrap-created installation ID is eligible to initialize state
+      // only when neither persistent mount contains evidence of prior use.
+      if (!(await directoryIsEmpty(journal)) || !(await directoryIsEmpty(status))) {
+        throw new Error("Updater journal is missing from an initialized installation");
+      }
+      state = newState(config);
+      state.maxClock = clockMilliseconds(clock());
+      await atomicWriteJson(statePath, state);
+    }
     await mkdir(catalogs, { mode: 0o700, recursive: true });
-    if (!(await lstat(catalogs)).isDirectory()) throw new Error("Invalid updater catalog archive");
     let archiveBytes = await catalogArchiveSize(catalogs);
 
-    const statePath = join(journal, "state.json");
-    const state = await loadJournal(statePath, catalogs, config);
     const queueReaderForTick = queueReader(requests);
     const published = new Map();
     let reconcile = state.activeJob !== null;
@@ -322,6 +339,7 @@ export async function createController(input, { engine, clock = Date.now, fetchC
     }
 
     async function writeJournal() {
+      pruneExpiredGrants(state);
       const data = JSON.stringify(state);
       if (Buffer.byteLength(data) >= MAX_STATE_BYTES) throw new Error("Updater journal limit exceeded");
       if (published.get(statePath) === data) return;
@@ -339,7 +357,7 @@ export async function createController(input, { engine, clock = Date.now, fetchC
       await writeJournal();
       // Publish the fail-closed notice before taking any maintenance step.
       await publish("public-notice.json", makeNotice(state.activeJob));
-      await publish("status-auth.json", makeStatusAuth(state, now));
+      await publish("status-auth.json", makeStatusAuth(state));
       await publish("snapshot.json", makeSnapshot(state, config, now));
     }
 
@@ -418,7 +436,7 @@ export async function createController(input, { engine, clock = Date.now, fetchC
       job.updatedAt = iso(now);
       if (step === "pull" && job.trigger === "deadline") {
         job.phase = "warning";
-        job.warningUntil = iso(now + WARNING_MS);
+        job.warningUntil = iso(state.maxClock + WARNING_MS);
         return;
       }
       if (step === "commit") state.currentVersion = job.targetVersion;
@@ -440,7 +458,7 @@ export async function createController(input, { engine, clock = Date.now, fetchC
       job.reconciling = true;
       await save(now);
       let proof;
-      try { proof = await engine.reconcile(structuredClone(job)); } catch { /* Ambiguous. */ }
+      try { proof = structuredClone(await engine.reconcile(structuredClone(job))); } catch { /* Ambiguous. */ }
       now = observeClock();
       if (proof?.action === "continue" && job.inFlight === null) {
         job.reconciling = false;
@@ -457,11 +475,17 @@ export async function createController(input, { engine, clock = Date.now, fetchC
       } else {
         requireRecovery(job, now);
       }
+      if (state.activeJob && !validActiveJob(job, state, config)) requireRecovery(job, now);
       await save(now);
     }
 
     async function advance(job, now) {
       if (job.phase === "recovery-required") return;
+      if (!validActiveJob(job, state, config)) {
+        requireRecovery(job, now);
+        await save(now);
+        return;
+      }
       const release = state.observedReleases[job.targetVersion];
       if (reconcile || job.inFlight !== null) {
         reconcile = false;
@@ -488,6 +512,7 @@ export async function createController(input, { engine, clock = Date.now, fetchC
       const finishedAt = observeClock();
       if (succeeded) completeStep(job, step, finishedAt);
       else if (step === "preflight" || step === "pull") failBeforeMutation(job, finishedAt);
+      if (state.activeJob && !validActiveJob(job, state, config)) requireRecovery(job, finishedAt);
       await save(finishedAt);
     }
 
@@ -497,28 +522,35 @@ export async function createController(input, { engine, clock = Date.now, fetchC
       const queue = await queueReaderForTick.read();
       const pending = queue.requests.filter(request => !Object.hasOwn(state.consumed, request.jobId));
       const manual = pending.some(request => request.command === "check"
-        || (request.command === "install" && !initialJob));
+        || (request.command === "install" && !initialJob && !clockRegressed(state, now)));
       const sourceRetryDue = !state.lastCheckError || state.lastCheckAttempt === null
         || now - state.lastCheckAttempt >= RETRY_MS;
       const canStart = () => !initialJob && !clockRegressed(state, now)
         && (state.retryAfter === null || now >= state.retryAfter);
       const { ready } = releaseChoices(state, config, now);
-      const deadlineDue = canStart() && ready && !state.blockedAutomatic[ready.version];
+      const deadlineDue = canStart() && ready;
       const dueForRefresh = sourceRetryDue && (refreshOnOpen || state.lastCheckError
         || state.lastCheckAttempt === null || now - state.lastCheckAttempt >= checkInterval || deadlineDue);
       const fresh = manual || (!initialJob && dueForRefresh) ? await refresh(now) : false;
       now = observeClock();
       if (!initialJob) refreshOnOpen = false;
 
+      pruneExpiredGrants(state);
+      const canGrant = !clockRegressed(state, now);
       for (const request of pending) {
         state.consumed[request.jobId] = true;
         if (request.command === "watch") {
-          grantWatch(state, request, now);
+          if (canGrant) grantWatch(state, request, now);
           continue;
         }
         if (request.command !== "install") continue;
         const job = makeJob({ id: request.jobId, actorUserId: request.actorUserId, targetVersion: request.targetVersion,
-          trigger: "administrator", previousVersion: state.currentVersion, now, statusTokenHash: request.statusTokenHash });
+          trigger: "administrator", previousVersion: state.currentVersion, now,
+          statusTokenHash: canGrant ? request.statusTokenHash : undefined });
+        if (!canGrant) {
+          recordOutcome(state, job, "failed", now, CLOCK_FAILURE);
+          continue;
+        }
         const candidate = state.observedReleases[request.targetVersion];
         const { options } = releaseChoices(state, config, now);
         if (state.activeJob || !fresh || !candidate || !selectUpdate([candidate], { ...options, automatic: false })) {
@@ -530,7 +562,7 @@ export async function createController(input, { engine, clock = Date.now, fetchC
 
       if (canStart() && !state.activeJob && fresh) {
         const { ready: target } = releaseChoices(state, config, now);
-        if (target && !state.blockedAutomatic[target.version]) {
+        if (target) {
           state.activeJob = makeJob({ id: randomUUID(), targetVersion: target.version, trigger: "deadline",
             previousVersion: state.currentVersion, now });
         }
@@ -567,7 +599,11 @@ export async function createController(input, { engine, clock = Date.now, fetchC
       },
     };
   } catch (error) {
-    await lock.close();
+    try {
+      await atomicWriteJson(join(status, "public-notice.json"), { maintenance: true, startsAt: null }, 0o644);
+      await atomicWriteJson(join(status, "status-auth.json"), {}, 0o644);
+    } catch { /* Keep the original journal failure. */ }
+    finally { await lock.close(); }
     throw error;
   }
 }
