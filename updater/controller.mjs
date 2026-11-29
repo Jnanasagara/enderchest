@@ -153,10 +153,21 @@ function releaseChoices(state, config, now) {
 
 function makeSnapshot(state, config, now) {
   const { available, automatic } = releaseChoices(state, config, now);
+  let latest = null;
+  for (const release of Object.values(state.observedReleases)) {
+    if (!latest || compareVersions(release.version, latest.version) > 0) latest = release;
+  }
   return {
     configured: true, installationId: config.installationId, currentVersion: state.currentVersion,
     checkedAt: state.checkedAt === null ? null : iso(state.checkedAt),
     lastCheckError: clockRegressed(state, now) ? CLOCK_FAILURE : state.lastCheckError,
+    latestRelease: latest && {
+      version: latest.version, notes: publishedText(latest.notes), publishedAt: latest.publishedAt,
+      ...(compareVersions(latest.version, state.currentVersion) <= 0 ? { compatibility: "current" }
+        : available?.version === latest.version ? { compatibility: "compatible" }
+          : { compatibility: "manual", reason: compareVersions(config.updaterVersion, latest.minUpdaterVersion) < 0
+            ? "updater" : !latest.platforms.includes(config.platform) ? "platform" : "upgrade-path" }),
+    },
     availableRelease: available && {
       version: available.version, notes: publishedText(available.notes),
       publishedAt: available.publishedAt, deadline: updateDeadline(available),

@@ -454,3 +454,19 @@ test("an online-abort proof cannot override a drain interrupted during maintenan
   assert.equal((await f.controller.tick()).activeJob.phase, "recovery-required");
   assert.equal((await json(join(f.config.paths.status, "public-notice.json"))).maintenance, true);
 });
+
+test("latest verified release reports manual upgrade while an older signed target remains available", async t => {
+  const f = await fixture(t);
+  f.records = [first, {
+    ...release("0.1.7", date), minUpdaterVersion: "1.1.0",
+    notes: "<release> Upgrade the host updater first.",
+  }];
+  const snapshot = await f.controller.tick();
+  assert.equal(snapshot.availableRelease.version, "0.1.6");
+  assert.deepEqual(snapshot.latestRelease, {
+    version: "0.1.7", notes: "release Upgrade the host updater first.",
+    publishedAt: iso(date), compatibility: "manual", reason: "updater",
+  });
+  assert.equal((await f.controller.snapshot()).latestRelease.version, "0.1.7");
+  assert.doesNotMatch(JSON.stringify(snapshot.latestRelease), /sha256|migrations|upgradeFrom/);
+});

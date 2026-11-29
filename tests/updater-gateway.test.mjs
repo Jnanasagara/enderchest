@@ -566,3 +566,20 @@ test("control is private and authenticated, and the public server rejects proxy-
     { headers: controlAuth })).status, 400);
   assert.equal(forwarded, 0);
 });
+
+test("maintenance advertises a same-origin read-only browser asset without putting job data in HTML", async t => {
+  const f = await fixture(t, (_req, res) => res.end("app"));
+  await Promise.all([f.snapshot(job), f.notice(true)]);
+  const page = await send(f.port, "/admin", { headers: { accept: "text/html" } });
+  assert.equal(page.status, 503);
+  const script = /<script type="module" src="([^"]+)"><\/script>/.exec(page.text)?.[1];
+  assert.equal(script, "/__enderchest/update-progress.js");
+  assert.match(page.headers["content-security-policy"], /default-src 'none'.*script-src 'self'.*connect-src 'self'/);
+  assert.doesNotMatch(page.text, new RegExp([token, job.id, job.targetVersion].join("|")));
+  const asset = await send(f.port, script);
+  assert.equal(asset.status, 200);
+  assert.match(asset.headers["content-type"], /^text\/javascript/);
+  assert.equal(asset.headers["cache-control"], "no-store");
+  assert.doesNotMatch(asset.text, new RegExp([token, job.id].join("|")));
+  assert.equal((await send(f.port, script, { method: "POST" })).status, 404);
+});

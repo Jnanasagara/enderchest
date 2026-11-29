@@ -1,0 +1,151 @@
+const STORAGE_KEY = "enderchest.update-progress.v1";
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const CAPABILITY = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+const VERSION = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+const FIRST_GRANT_WINDOW = 30_000;
+
+export const phaseLabels = {
+  preflight: "Checking update prerequisites",
+  pull: "Downloading verified release",
+  warning: "Maintenance warning",
+  drain: "Waiting for active operations",
+  backup: "Creating and verifying backup",
+  migrate: "Applying database migrations",
+  startCandidate: "Starting the new version",
+  verify: "Verifying the new version",
+  commit: "Recording the installed version",
+  resume: "Restoring access",
+  rollback: "Restoring the previous version",
+  completed: "Completed",
+  failed: "Failed",
+  "rolled-back": "Previous version restored",
+  "recovery-required": "Local recovery required",
+};
+const END_STATES = new Set(["completed", "failed", "rolled-back"]);
+const MESSAGES = new Set([
+  "Update prerequisites could not be verified.",
+  "Update recovery requires local attention.",
+  "Automatic updates are paused until the system clock catches up.",
+  "Another update is already in progress.",
+  "The previous version was restored.",
+]);
+
+/** @typedef {{jobId: string, token: string, requestedAt: number, observed: boolean}} StatusCapability */
+/** @typedef {import("../app/lib/updates").UpdateJob} UpdateJob */
+/** @typedef {{state: "waiting" | "denied" | "unavailable"} | {state: "job", job: UpdateJob}} Progress */
+
+export const progressMessages = {
+  waiting: "Waiting for the updater to publish progress.",
+  denied: "Progress access expired or was revoked.",
+  unavailable: "Progress is temporarily unavailable. Trying again.",
+};
+
+export function newUpdateId() {
+  // getRandomValues also works for legacy local HTTP deployments.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+/** @param {string} jobId @returns {StatusCapability} */
+export function newStatusCapability(jobId) {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const token = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return { jobId, token, requestedAt: Date.now(), observed: false };
+}
+
+/** @returns {StatusCapability | null} */
+export function restoreStatusCapability() {
+  try {
+    const record = JSON.parse(sessionStorage.getItem(STORAGE_KEY) ?? "null");
+    if (record && typeof record.jobId === "string" && UUID.test(record.jobId)
+        && typeof record.token === "string" && CAPABILITY.test(record.token)
+        && Number.isSafeInteger(record.requestedAt) && typeof record.observed === "boolean") {
+      return { jobId: record.jobId, token: record.token, requestedAt: record.requestedAt, observed: record.observed };
+    }
+  } catch { /* Storage can be disabled in the browser. */ }
+  return null;
+}
+
+/** @param {StatusCapability | null} capability */
+export function storeStatusCapability(capability) {
+  if (capability) sessionStorage.setItem(STORAGE_KEY, JSON.stringify(capability));
+  else sessionStorage.removeItem(STORAGE_KEY);
+}
+
+/** @param {string} jobId @returns {UpdateJob} */
+function publicJob(value, jobId) {
+  const { id, targetVersion, trigger, phase, createdAt, updatedAt, warningUntil, message } = value;
+  if (id !== jobId || typeof targetVersion !== "string" || !VERSION.test(targetVersion)
+      || !["administrator", "deadline"].includes(trigger) || !Object.hasOwn(phaseLabels, phase)
+      || ![createdAt, updatedAt].every(value => typeof value === "string" && Number.isFinite(Date.parse(value)))) {
+    throw new Error("Invalid update progress");
+  }
+  return { id, targetVersion, trigger, phase, createdAt, updatedAt,
+    ...(typeof warningUntil === "string" && Number.isFinite(Date.parse(warningUntil)) && { warningUntil }),
+    ...(MESSAGES.has(message) && { message }) };
+}
+
+/** @param {StatusCapability} capability @param {(progress: Progress) => void} onProgress */
+export function trackUpdateProgress(capability, onProgress) {
+  const controller = new AbortController();
+  let observed = capability.observed;
+  let timer;
+
+  async function poll() {
+    try {
+      const response = await fetch("/__enderchest/update-status/" + capability.jobId, {
+        headers: { authorization: "Bearer " + capability.token },
+        credentials: "omit", cache: "no-store", redirect: "error",
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
+      });
+      if (controller.signal.aborted) return;
+      if (response.status === 401 || response.status === 404) {
+        if (observed || Date.now() - capability.requestedAt >= FIRST_GRANT_WINDOW) {
+          onProgress({ state: "denied" });
+          return;
+        }
+        onProgress({ state: "waiting" });
+      } else {
+        if (!response.ok) throw new Error("Unavailable update progress");
+        const job = publicJob(await response.json(), capability.jobId);
+        if (controller.signal.aborted) return;
+        if (!observed) {
+          observed = true;
+          if (restoreStatusCapability()?.token === capability.token) {
+            try { storeStatusCapability({ ...capability, observed }); } catch { /* Still usable in this tab. */ }
+          }
+        }
+        onProgress({ state: "job", job });
+        if (END_STATES.has(job.phase)) return;
+      }
+    } catch {
+      if (controller.signal.aborted) return;
+      onProgress({ state: "unavailable" });
+    }
+    timer = setTimeout(poll, 2500);
+  }
+
+  void poll();
+  return () => {
+    controller.abort();
+    clearTimeout(timer);
+  };
+}
+
+// The gateway serves this module from its reserved path while the app is down.
+if (typeof document !== "undefined") {
+  const output = document.getElementById("ender-maintenance-progress");
+  const capability = output && restoreStatusCapability();
+  if (capability) {
+    const stop = trackUpdateProgress(capability, progress => {
+      output.hidden = false;
+      output.textContent = progress.state === "job"
+        ? "Version " + progress.job.targetVersion + " · " + phaseLabels[progress.job.phase]
+        : progressMessages[progress.state];
+    });
+    window.addEventListener("pagehide", stop, { once: true });
+  }
+}

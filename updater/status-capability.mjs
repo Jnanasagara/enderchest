@@ -34,7 +34,7 @@ export async function readStatusSnapshot(statusRoot, installationId) {
   return snapshot;
 }
 
-function redactJob(job) {
+export function redactJob(job) {
   const { id, targetVersion, trigger, phase, createdAt, updatedAt, warningUntil, message } = job;
   if (!isUuid(id) || !["administrator", "deadline"].includes(trigger)
       || !(BEFORE_MAINTENANCE.has(phase) || MAINTENANCE.has(phase) || TERMINAL.has(phase))) {

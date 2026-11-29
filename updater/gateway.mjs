@@ -12,6 +12,7 @@ import { createStatusReader, readStatusSnapshot, snapshotNeedsMaintenance } from
 const PREFIX = "/__enderchest";
 const NOTICE_PATH = PREFIX + "/update-notice";
 const STATUS_PREFIX = PREFIX + "/update-status/";
+const PROGRESS_ASSET_PATH = PREFIX + "/update-progress.js";
 const CLOSED_NOTICE = Object.freeze({ maintenance: true, startsAt: null });
 const UNCONFIRMED_GATE = Object.freeze({ notice: CLOSED_NOTICE, confirmed: false });
 const CONTROL_SECRET = /^[0-9a-f]{64}$/;
@@ -22,7 +23,9 @@ const HOP_HEADERS = [
 const MAINTENANCE_PAGE = `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>EnderChest maintenance</title><h1>EnderChest is temporarily unavailable</h1>
-<p>Maintenance is in progress. Please try again shortly.</p></html>`;
+<p>Maintenance is in progress. Please try again shortly.</p>
+<p id="ender-maintenance-progress" role="status" hidden></p>
+<script type="module" src="${PROGRESS_ASSET_PATH}"></script></html>`;
 
 function parseOrigin(value, protocols) {
   const url = new URL(value);
@@ -93,7 +96,11 @@ function json(res, status, value, headers) {
 function maintenancePage(req, res) {
   const headers = { "retry-after": "30" };
   if (req.headers.accept?.includes("text/html")) {
-    send(res, 503, "text/html; charset=utf-8", MAINTENANCE_PAGE, headers);
+    send(res, 503, "text/html; charset=utf-8", MAINTENANCE_PAGE, {
+      ...headers,
+      "content-security-policy": "default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+      "referrer-policy": "no-referrer",
+    });
   } else {
     json(res, 503, { error: "Maintenance in progress." }, headers);
   }
@@ -240,6 +247,10 @@ export async function createGateway({
     if (path === "/drain" || path === "/maintenance") return json(res, 404, { error: "Not found." });
     if (path === PREFIX || path.startsWith(PREFIX + "/")) {
       if (req.method === "GET" && path === NOTICE_PATH) return json(res, 200, (await gate()).notice);
+      if (req.method === "GET" && path === PROGRESS_ASSET_PATH) {
+        return send(res, 200, "text/javascript; charset=utf-8",
+          await readFile(new URL("./browser-status.mjs", import.meta.url)));
+      }
       if (req.method === "GET" && path.startsWith(STATUS_PREFIX)) {
         const result = await readJobStatus(path.slice(STATUS_PREFIX.length), authorization(req));
         if (result.status === 200) return json(res, 200, result.job);

@@ -13,7 +13,7 @@ export function loadRoute(file, dependencies) {
   }).outputText;
   const exports = {};
   vm.runInNewContext(source, {
-    exports, Request, Response, Buffer, URL, AbortSignal, console, process,
+    exports, Request, Response, Buffer, TextDecoder, URL, AbortSignal, console, process,
     require(name) { return Object.hasOwn(dependencies, name) ? dependencies[name] : require(name); },
   }, { filename: file });
   return exports;
