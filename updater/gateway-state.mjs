@@ -1,23 +1,35 @@
-import { lstat } from "node:fs/promises";
-import { join } from "node:path";
-import { atomicWriteJson, readJson } from "./state.mjs";
+import { open, readdir } from "node:fs/promises";
+import { isAbsolute, join, resolve, sep } from "node:path";
+import { clockMilliseconds } from "./releases.mjs";
+import { atomicWriteJson, readJson, syncDirectory } from "./state.mjs";
 
 const UPSTREAM_FILE = "pending-upstream.json";
 export const CAPABILITY_CLOCK_FILE = "capability-clock.json";
 
-export async function isNewPrivateState(stateRoot) {
-  const missing = await Promise.all([UPSTREAM_FILE, CAPABILITY_CLOCK_FILE].map(async name => {
+export async function initializeGatewayState(stateRoot) {
+  if (!isAbsolute(stateRoot) || stateRoot !== resolve(stateRoot) || stateRoot === sep
+      || (await readdir(stateRoot)).length !== 0) {
+    throw new Error("Gateway bootstrap requires an empty private state directory");
+  }
+  const initialState = [
+    [UPSTREAM_FILE, { pending: false }],
+    [CAPABILITY_CLOCK_FILE, { highWater: clockMilliseconds(Date.now()) }],
+  ];
+  for (const [name, value] of initialState) {
+    // Ordinary startup requires both files. A partial bootstrap is preserved
+    // and cannot be overwritten on a subsequent attempt.
+    const file = await open(join(stateRoot, name), "wx", 0o600);
     try {
-      await lstat(join(stateRoot, name));
-      return false;
-    } catch (error) {
-      return error.code === "ENOENT";
+      await file.writeFile(JSON.stringify(value) + "\n");
+      await file.sync();
+    } finally {
+      await file.close();
     }
-  }));
-  return missing.every(Boolean);
+    await syncDirectory(stateRoot);
+  }
 }
 
-export async function createUpstreamState(stateRoot, initialize) {
+export async function createUpstreamState(stateRoot) {
   const path = join(stateRoot, UPSTREAM_FILE);
   let active = 0;
   let uncertain = false;
@@ -26,16 +38,11 @@ export async function createUpstreamState(stateRoot, initialize) {
 
   const persist = pending => atomicWriteJson(path, { pending });
   try {
-    try {
-      const state = await readJson(path, 1024);
-      if (typeof state?.pending !== "boolean" || Object.keys(state).length !== 1) {
-        throw new Error("Invalid outstanding upstream state");
-      }
-      uncertain = state.pending;
-    } catch (error) {
-      if (error.code !== "ENOENT" || !initialize) throw error;
-      await persist(false);
+    const state = await readJson(path, 1024);
+    if (typeof state?.pending !== "boolean" || Object.keys(state).length !== 1) {
+      throw new Error("Invalid outstanding upstream state");
     }
+    uncertain = state.pending;
   } catch {
     uncertain = broken = true;
   }

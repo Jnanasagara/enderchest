@@ -59,18 +59,12 @@ async function readClock(path) {
   return clockMilliseconds(state.highWater);
 }
 
-async function createExpiryClock(stateRoot, clock, initialize) {
+async function createExpiryClock(stateRoot, clock) {
   const path = join(stateRoot, CAPABILITY_CLOCK_FILE);
   let highWater;
   let failed = false;
   let updates = Promise.resolve();
-  try {
-    try { highWater = await readClock(path); } catch (error) {
-      if (error.code !== "ENOENT" || !initialize) throw error;
-      highWater = clockMilliseconds(clock());
-      await atomicWriteJson(path, { highWater });
-    }
-  } catch { failed = true; }
+  try { highWater = await readClock(path); } catch { failed = true; }
 
   return () => {
     const update = updates.then(async () => {
@@ -110,8 +104,8 @@ async function matchingExpiry(statusRoot, jobId, candidate) {
   return expiresAt;
 }
 
-export async function createStatusReader({ statusRoot, stateRoot, installationId, clock, initialize }) {
-  const observeExpiryTime = await createExpiryClock(stateRoot, clock, initialize);
+export async function createStatusReader({ statusRoot, stateRoot, installationId, clock }) {
+  const observeExpiryTime = await createExpiryClock(stateRoot, clock);
   return async (jobId, authorization) => {
     const match = typeof authorization === "string" && /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(authorization);
     if (!isUuid(jobId) || !match) return { status: 401 };

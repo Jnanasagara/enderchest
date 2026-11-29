@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, mkdir, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import { atomicWriteJson } from "../updater/state.mjs";
+import { promisify } from "node:util";
+import { atomicWriteJson, readJson } from "../updater/state.mjs";
 import { createGateway } from "../updater/gateway.mjs";
 
 const installationId = "10000000-0000-4000-8000-000000000001";
@@ -22,6 +23,7 @@ const statusPath = jobId => "/__enderchest/update-status/" + jobId;
 const noticePath = "/__enderchest/update-notice";
 const authorization = { authorization: "Bearer " + token };
 const controlAuth = { authorization: "Bearer " + controlSecret };
+const runFile = promisify(execFile);
 const job = {
   id, phase: "drain", targetVersion: "1.2.3", trigger: "administrator",
   createdAt: "2026-11-29T00:00:00.000Z", updatedAt: "2026-11-29T00:01:00.000Z",
@@ -77,6 +79,10 @@ async function fixture(t, backendHandler, { start = true, publicOrigin = null } 
     await rm(root, { recursive: true, force: true });
   });
   await Promise.all([mkdir(statusRoot), mkdir(stateRoot)]);
+  await Promise.all([
+    atomicWriteJson(join(stateRoot, "pending-upstream.json"), { pending: false }),
+    atomicWriteJson(join(stateRoot, "capability-clock.json"), { highWater: initialTime }),
+  ]);
   const backendPort = await listen(backend);
   let now = initialTime;
   const options = {
@@ -265,6 +271,39 @@ test("canceling an incomplete client upload releases its upstream socket and lea
   assert.deepEqual((await f.drain()).json(), { maintenance: true, activeRequests: 0, uncertain: true });
 });
 
+test("a final backend response to a partially forwarded upload leaves durable uncertainty", { timeout: 10_000 }, async t => {
+  const finishWork = Promise.withResolvers();
+  let pendingWork = false;
+  const f = await fixture(t, (req, res) => {
+    req.on("error", () => {});
+    req.once("data", async () => {
+      pendingWork = true;
+      res.end("early response");
+      await finishWork.promise;
+      pendingWork = false;
+    });
+  });
+  const upload = request({
+    hostname: "127.0.0.1", port: f.port, method: "POST", agent: false, headers: { "content-length": 100 },
+  });
+  upload.on("error", () => {});
+  upload.write("first bytes only");
+  try {
+    assert.equal(await collect((await once(upload, "response"))[0]), "early response");
+    await f.notice(true);
+    await eventually(async () => (await f.drain()).json().activeRequests === 0);
+    assert.equal(pendingWork, true);
+    assert.deepEqual((await f.drain()).json(), { maintenance: true, activeRequests: 0, uncertain: true });
+    upload.destroy();
+    await f.gateway.closeGateway();
+    const restarted = await f.open();
+    assert.deepEqual((await restarted.drain()).json(), { maintenance: true, activeRequests: 0, uncertain: true });
+  } finally {
+    upload.destroy();
+    finishWork.resolve();
+  }
+});
+
 test("a disconnected reader does not leave its streamed backend operation stuck", async t => {
   const finish = Promise.withResolvers();
   const bodyFinished = Promise.withResolvers();
@@ -344,8 +383,67 @@ test("a missing upstream marker in an initialized gateway fails drain closed aft
   await f.gateway.closeGateway();
   await unlink(join(f.stateRoot, "pending-upstream.json"));
   await f.notice(true);
+  await f.snapshot(job);
   const restarted = await f.open();
   assert.deepEqual((await restarted.drain()).json(), { maintenance: true, activeRequests: 0, uncertain: true });
+  assert.equal((await send(restarted.port, statusPath(id), { headers: authorization })).status, 200);
+});
+
+test("losing both private state files cannot erase uncertainty or revive an expired capability", async t => {
+  const f = await fixture(t, async (req, res) => {
+    await collect(req);
+    res.destroy();
+  });
+  await f.snapshot({ ...job, phase: "pull" });
+  const status = port => send(port, statusPath(id), { headers: authorization });
+  assert.equal((await status(f.port)).status, 200);
+  f.setTime(Date.parse(expiresAt));
+  assert.equal((await status(f.port)).status, 401);
+  assert.equal((await send(f.port, "/upload", { method: "POST", body: "uncertain effect" })).status, 502);
+  await f.notice(true);
+  await eventually(async () => (await f.drain()).json().activeRequests === 0);
+  assert.equal((await f.drain()).json().uncertain, true);
+  await f.gateway.closeGateway();
+  await Promise.all(["pending-upstream.json", "capability-clock.json"].map(name => unlink(join(f.stateRoot, name))));
+  f.setTime(initialTime);
+  const restarted = await f.open();
+  assert.deepEqual({
+    capability: (await status(restarted.port)).status,
+    drain: (await restarted.drain()).json(),
+    files: await readdir(f.stateRoot),
+  }, {
+    capability: 503,
+    drain: { maintenance: true, activeRequests: 0, uncertain: true },
+    files: [],
+  });
+  assert.deepEqual((await send(restarted.port, noticePath)).json(), { maintenance: true, startsAt: null });
+});
+
+test("the explicit bootstrap initializes an empty volume and refuses existing or partial state", async t => {
+  const root = await mkdtemp(join(tmpdir(), "enderchest-gateway-bootstrap-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const initialize = () => runFile(process.execPath, ["updater/gateway.mjs", "--initialize-state"], {
+    cwd: new URL("..", import.meta.url),
+    env: {
+      ...process.env,
+      ENDER_UPDATE_GATEWAY_STATE_ROOT: root,
+      ENDER_UPDATE_CONTROL_SECRET_FILE: join(root, "absent-secret"),
+    },
+  });
+  await initialize();
+  const pendingPath = join(root, "pending-upstream.json");
+  const clockPath = join(root, "capability-clock.json");
+  assert.deepEqual(await readJson(pendingPath, 1024), { pending: false });
+  const clock = await readJson(clockPath, 1024);
+  assert.ok(Number.isSafeInteger(clock.highWater));
+  await atomicWriteJson(pendingPath, { pending: true });
+  await assert.rejects(initialize);
+  assert.deepEqual(await readJson(pendingPath, 1024), { pending: true });
+  assert.deepEqual(await readJson(clockPath, 1024), clock);
+  await unlink(pendingPath);
+  await assert.rejects(initialize);
+  assert.deepEqual(await readdir(root), ["capability-clock.json"]);
+  assert.deepEqual(await readJson(clockPath, 1024), clock);
 });
 
 test("the generic notice and capability-protected job status work while the app is down", async t => {
@@ -426,6 +524,31 @@ test("missing or malformed durable maintenance state closes the gateway", async 
     assert.equal((await send(f.port, "/mutation", { method: "POST" })).status, 503);
     assert.deepEqual((await send(f.port, noticePath)).json(), { maintenance: true, startsAt: null });
   }
+});
+
+test("private control cannot acknowledge a closed gate inferred from a missing or corrupt notice", async t => {
+  const f = await fixture(t, (_req, res) => res.end("app"));
+  for (const corrupt of [
+    () => unlink(join(f.statusRoot, "public-notice.json")),
+    () => writeFile(join(f.statusRoot, "public-notice.json"), "{"),
+    () => f.put("public-notice.json", { maintenance: true, startsAt: "invalid" }),
+  ]) {
+    await corrupt();
+    const response = await f.maintenance(true);
+    assert.deepEqual([response.status, response.json(), (await f.drain()).json()], [
+      409,
+      { maintenance: true, activeRequests: 0, uncertain: true },
+      { maintenance: true, activeRequests: 0, uncertain: true },
+    ]);
+    assert.deepEqual((await send(f.port, noticePath)).json(), { maintenance: true, startsAt: null });
+    assert.equal((await send(f.port, "/")).status, 503);
+  }
+  await f.notice(true);
+  const confirmed = await f.maintenance(true);
+  assert.equal(confirmed.status, 200);
+  assert.deepEqual(confirmed.json(), { maintenance: true, activeRequests: 0, uncertain: false });
+  await f.notice(false);
+  assert.equal((await send(f.port, "/")).text, "app");
 });
 
 test("control is private and authenticated, and the public server rejects proxy-form targets", async t => {

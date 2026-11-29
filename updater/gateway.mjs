@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createUpstreamState, isNewPrivateState } from "./gateway-state.mjs";
+import { createUpstreamState, initializeGatewayState } from "./gateway-state.mjs";
 import { parseUtcTimestamp } from "./releases.mjs";
 import { isUuid, readJson } from "./state.mjs";
 import { createStatusReader, readStatusSnapshot, snapshotNeedsMaintenance } from "./status-capability.mjs";
@@ -13,6 +13,7 @@ const PREFIX = "/__enderchest";
 const NOTICE_PATH = PREFIX + "/update-notice";
 const STATUS_PREFIX = PREFIX + "/update-status/";
 const CLOSED_NOTICE = Object.freeze({ maintenance: true, startsAt: null });
+const UNCONFIRMED_GATE = Object.freeze({ notice: CLOSED_NOTICE, confirmed: false });
 const CONTROL_SECRET = /^[0-9a-f]{64}$/;
 const HOP_HEADERS = [
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
@@ -156,11 +157,14 @@ function proxy(backend, origin, req, res) {
     upstream.on("close", () => { if (!response?.complete) fail(); });
     upstream.on("response", incoming => {
       response = incoming;
+      const early = !req.complete || !upstream.writableFinished;
       incoming.on("error", fail);
       incoming.on("close", () => { if (!incoming.complete) fail(); });
       incoming.on("end", () => {
-        finish(false);
-        if (!upstream.writableEnded) upstream.destroy();
+        // A final response to a partial upload does not prove that the
+        // backend's handling of the bytes it received has stopped.
+        finish(early);
+        if (!upstream.writableFinished) upstream.destroy();
       });
       if (res.destroyed) incoming.resume();
       else {
@@ -205,29 +209,28 @@ export async function createGateway({
       || typeof controlSecret !== "string"
       || !CONTROL_SECRET.test(controlSecret)) throw new Error("Invalid gateway configuration");
 
-  const initialize = await isNewPrivateState(stateRoot);
   const [upstream, readJobStatus] = await Promise.all([
-    createUpstreamState(stateRoot, initialize),
-    createStatusReader({ statusRoot, stateRoot, installationId, clock, initialize }),
+    createUpstreamState(stateRoot),
+    createStatusReader({ statusRoot, stateRoot, installationId, clock }),
   ]);
   const active = new Set();
   const secret = Buffer.from(controlSecret);
   let drainRevision = 0;
   let closing;
 
-  async function notice() {
+  async function gate() {
     try {
       const value = await readJson(join(statusRoot, "public-notice.json"), 1024);
       if (typeof value?.maintenance !== "boolean" || Object.keys(value).length !== 2
-          || !Object.hasOwn(value, "startsAt")) return CLOSED_NOTICE;
+          || !Object.hasOwn(value, "startsAt")) return UNCONFIRMED_GATE;
       if (value.startsAt !== null) parseUtcTimestamp(value.startsAt);
-      if (value.maintenance) return { maintenance: true, startsAt: value.startsAt };
       // The worker writes notice first. Check the snapshot before opening so
       // a stale or damaged normal notice cannot hide durable recovery state.
-      const snapshot = await readStatusSnapshot(statusRoot, installationId);
-      return snapshotNeedsMaintenance(snapshot) ? CLOSED_NOTICE
-        : { maintenance: false, startsAt: value.startsAt };
-    } catch { return CLOSED_NOTICE; }
+      if (!value.maintenance && snapshotNeedsMaintenance(await readStatusSnapshot(statusRoot, installationId))) {
+        return UNCONFIRMED_GATE;
+      }
+      return { notice: value, confirmed: true };
+    } catch { return UNCONFIRMED_GATE; }
   }
 
   async function handlePublic(req, res) {
@@ -236,7 +239,7 @@ export async function createGateway({
     if (!path || !origin) return json(res, 400, { error: "Invalid request." });
     if (path === "/drain" || path === "/maintenance") return json(res, 404, { error: "Not found." });
     if (path === PREFIX || path.startsWith(PREFIX + "/")) {
-      if (req.method === "GET" && path === NOTICE_PATH) return json(res, 200, await notice());
+      if (req.method === "GET" && path === NOTICE_PATH) return json(res, 200, (await gate()).notice);
       if (req.method === "GET" && path.startsWith(STATUS_PREFIX)) {
         const result = await readJobStatus(path.slice(STATUS_PREFIX.length), authorization(req));
         if (result.status === 200) return json(res, 200, result.job);
@@ -246,7 +249,7 @@ export async function createGateway({
     }
 
     const revision = drainRevision;
-    if ((await notice()).maintenance || revision !== drainRevision || closing) return maintenancePage(req, res);
+    if ((await gate()).notice.maintenance || revision !== drainRevision || closing) return maintenancePage(req, res);
     if (req.destroyed || res.destroyed) return;
     const operation = (async () => {
       await upstream.begin();
@@ -263,23 +266,26 @@ export async function createGateway({
   }
 
   async function drainState() {
-    const { maintenance } = await notice();
+    const { notice: { maintenance }, confirmed } = await gate();
     // Invalidate any open-notice read still in progress before reporting a
     // closed gate. Rejected public requests do not hold the drain open.
     if (maintenance) drainRevision++;
-    return { maintenance, activeRequests: active.size, uncertain: upstream.uncertain };
+    return {
+      confirmed,
+      state: { maintenance, activeRequests: active.size, uncertain: !confirmed || upstream.uncertain },
+    };
   }
 
   async function handleControl(req, res) {
     if (!hasControlSecret(req, secret)) return json(res, 401, { error: "Unauthorized." });
     if (req.method === "GET" && req.url === "/drain") {
-      return json(res, 200, await drainState());
+      return json(res, 200, (await drainState()).state);
     }
     if (req.method === "POST" && req.url === "/maintenance") {
       const enabled = await requestedMaintenance(req);
       if (enabled === undefined) return json(res, 400, { error: "Invalid request." });
-      const state = await drainState();
-      return json(res, enabled === state.maintenance ? 200 : 409, state);
+      const { confirmed, state } = await drainState();
+      return json(res, confirmed && enabled === state.maintenance ? 200 : 409, state);
     }
     return json(res, 404, { error: "Not found." });
   }
@@ -309,12 +315,20 @@ export async function createGateway({
 
 async function main() {
   const env = process.env;
+  const stateRoot = env.ENDER_UPDATE_GATEWAY_STATE_ROOT || "/var/lib/enderchest/gateway";
+  if (process.argv.length > 2) {
+    if (process.argv.length === 3 && process.argv[2] === "--initialize-state") {
+      await initializeGatewayState(stateRoot);
+      return;
+    }
+    throw new Error("Invalid gateway command");
+  }
   const controlSecret = await readFile(env.ENDER_UPDATE_CONTROL_SECRET_FILE
     || "/run/secrets/enderchest-gateway-control", "utf8");
   const gateway = await createGateway({
     backend: env.ENDER_UPDATE_GATEWAY_BACKEND || "http://app:3000",
     statusRoot: env.ENDER_UPDATE_STATUS_ROOT || "/var/lib/enderchest/status",
-    stateRoot: env.ENDER_UPDATE_GATEWAY_STATE_ROOT || "/var/lib/enderchest/gateway",
+    stateRoot,
     installationId: env.ENDER_UPDATE_INSTALLATION_ID,
     publicOrigin: env.ENDER_UPDATE_PUBLIC_ORIGIN || null,
     controlSecret: controlSecret.replace(/\r?\n$/, ""),
