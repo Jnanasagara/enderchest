@@ -35,7 +35,7 @@ const multiplex = output => {
   return Buffer.concat([header, bytes]);
 };
 
-export async function engineFixture(t, { migrations = [legacy, delta], failMigration = false } = {}) {
+export async function engineFixture(t, { migrations = [legacy, delta], failMigration = false, namedVolumeRole } = {}) {
   const root = await mkdtemp(join(tmpdir(), "ender-worker-engine-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const paths = {};
@@ -112,6 +112,31 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
   ];
   worker.Mounts.push(mount("/daemon/docker", paths.imagefs, false));
   worker.HostConfig.Mounts = [{ Type: "bind", Source: "/daemon/docker", Target: paths.imagefs, ReadOnly: true }];
+  const volumes = new Map([[gatewayPrivate.Name, {
+    Name: gatewayPrivate.Name, Driver: "local", Scope: "local", Mountpoint: gatewayPrivate.Source, Options: null,
+  }]]);
+  if (namedVolumeRole) {
+    const storage = namedVolumeRole === "app-storage";
+    const name = storage ? "fixture-shared-storage" : "fixture-shared-status";
+    const source = "/daemon/docker/volumes/" + name + "/_data";
+    const attachments = storage ? [[app, "/status/storage"], [worker, paths.objects], [garage, "/var/lib/garage/data"]]
+      : [[app, paths.status], [worker, paths.status], [gateway, "/var/lib/enderchest/status"]];
+    for (const [container, target] of attachments) {
+      const existing = container.Mounts.find(item => item.Destination === target);
+      if (namedVolumeRole === "app-status" && container === gateway) {
+        container.Mounts = container.Mounts.filter(item => item !== existing);
+        container.HostConfig.Mounts = container.HostConfig.Mounts.filter(item => item.Target !== target);
+        continue;
+      }
+      Object.assign(existing, { Type: "volume", Name: name, Source: source });
+      const inputs = container.HostConfig.Mounts ??= [];
+      const index = inputs.findIndex(item => item.Target === target);
+      const input = { Type: "volume", Source: name, Target: target, ReadOnly: !existing.RW };
+      if (index === -1) inputs.push(input);
+      else inputs[index] = input;
+    }
+    volumes.set(name, { Name: name, Driver: "local", Scope: "local", Mountpoint: source, Options: null });
+  }
   const config = {
     installationId, platform: "linux/amd64", currentVersion: "0.1.5",
     paths: Object.fromEntries(["journal", "status", "requests"].map(name => [name, paths[name]])),
@@ -157,9 +182,10 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
       Driver: controls.driver, DriverStatus: controls.containerd ? [["driver-type", "io.containerd.snapshotter.v1"]] : [],
     });
     if (path === "/version") return json(res, { Os: "linux", Arch: "amd64" });
-    if (path === "/volumes/" + gatewayPrivate.Name) return json(res, {
-      Name: gatewayPrivate.Name, Driver: "local", Mountpoint: gatewayPrivate.Source, Options: null,
-    });
+    if (path.startsWith("/volumes/")) {
+      const volume = volumes.get(path.slice("/volumes/".length));
+      return volume ? json(res, volume) : json(res, {}, 404);
+    }
     if (path === "/networks/" + networkId) return json(res, {
       Containers: controls.foreignAlias ? { [foreign.Id]: { Name: "unrelated-fixture" } } : {},
       Id: networkId, Name: network, Scope: "local", Driver: "bridge",
@@ -303,5 +329,5 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
       };
     },
   });
-  return { adapter, root: paths, config, release, job, calls, controls, services, look, previous, target, activateManual };
+  return { adapter, root: paths, config, release, job, calls, controls, services, look, previous, target, activateManual, volumes };
 }

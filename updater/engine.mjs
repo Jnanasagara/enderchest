@@ -204,6 +204,22 @@ export function createEngine(config, {
     }
   }
 
+  async function checkRoleMounts(container, rules, dockerSocketSource) {
+    validateRoleMounts(container, rules, dockerSocketSource);
+    await Promise.all(container.Mounts.filter(mount => mount.Type === "volume").map(async mount => {
+      // Container inspect shows the resolved attachment, even when the volume
+      // object itself maps that mountpoint to another filesystem or host path.
+      const volume = await docker.json("GET", "/volumes/" + encodeURIComponent(mount.Name));
+      const options = volume?.Options;
+      const plain = options === null || (options && typeof options === "object"
+        && !Array.isArray(options) && Object.keys(options).length === 0);
+      if (volume?.Name !== mount.Name || volume.Driver !== "local" || volume.Scope !== "local"
+        || volume.Mountpoint !== mount.Source || !plain) {
+        throw new Error("Managed app and gateway require a plain, isolated Docker volume");
+      }
+    }));
+  }
+
   async function checkGatewayMounts(gateway, worker, status) {
     const env = containerEnv(gateway);
     const secret = requireReadOnlyPath(worker, engine.gatewaySecretFile);
@@ -212,7 +228,7 @@ export function createEngine(config, {
     const gatewayStatus = env.get("ENDER_UPDATE_STATUS_ROOT") ?? "/var/lib/enderchest/status";
     const gatewaySecret = env.get("ENDER_UPDATE_CONTROL_SECRET_FILE") ?? "/run/secrets/enderchest-gateway-control";
     if (new Set([gatewayState, gatewayStatus, gatewaySecret]).size !== 3) throw new Error("Gateway role mounts overlap");
-    validateRoleMounts(gateway, {
+    await checkRoleMounts(gateway, {
       [gatewayStatus]: { writable: false, source: status },
       [gatewayState]: { writable: true },
       [gatewaySecret]: {
@@ -220,13 +236,8 @@ export function createEngine(config, {
       },
     }, worker.Mounts.find(mount => mount.Destination === "/var/run/docker.sock")?.Source);
     const privateMount = gateway.Mounts.find(item => item.Destination === gatewayState);
-    if (privateMount) {
-      if (privateMount.Type !== "volume") throw new Error("Gateway private state requires a managed volume");
-      const inspect = await docker.json("GET", "/volumes/" + encodeURIComponent(privateMount.Name));
-      if (inspect?.Name !== privateMount.Name || inspect.Driver !== "local"
-        || inspect.Mountpoint !== privateMount.Source || Object.keys(inspect.Options ?? {}).length) {
-        throw new Error("Gateway private state volume must be local and isolated");
-      }
+    if (privateMount && privateMount.Type !== "volume") {
+      throw new Error("Gateway private state requires a managed volume");
     }
   }
 
@@ -282,9 +293,9 @@ export function createEngine(config, {
     return { postgres, garage, source, backup, state, dockerSocketSource };
   }
 
-  function appSettings(context, app) {
+  async function appSettings(context, app) {
     assertAppFamily(app);
-    validateRoleMounts(app, {
+    await checkRoleMounts(app, {
       "/status/storage": { writable: false, source: context.source },
       "/status/backups": { writable: false, source: context.backup },
       [config.paths.requests]: { writable: true, source: context.state.requests },
@@ -470,7 +481,7 @@ export function createEngine(config, {
     if (await gate() !== 0) throw new Error("Managed gateway is not drained");
     const old = await originals(evidence);
     if (!MUTABLE.every(role => stopped(old[role]))) throw new Error("A previous container is active");
-    const { db } = appSettings(ctx, old.app);
+    const { db } = await appSettings(ctx, old.app);
     const spec = migrationSpec(engine, installationId, evidence, db);
     const runner = assertMigration(await docker.container(runnerName(evidence.jobId)), runnerName(evidence.jobId),
       evidence.migration?.id, spec, evidence.targetImageId);
@@ -483,7 +494,7 @@ export function createEngine(config, {
     if (await gate() !== 0) throw new Error("Managed gateway is not drained");
     const [app, cleanup] = await Promise.all(MUTABLE.map(role => currentCandidate(evidence, role)));
     if (!running(app) || (!cleanupMayRun && !stopped(cleanup))) throw new Error("Candidate startup is incomplete");
-    const { env } = appSettings(ctx, app);
+    const { env } = await appSettings(ctx, app);
     validateCleanup(cleanup);
     await waitApp(app);
     const version = (await docker.exec(app.Id, ["node", "-p", "require('/app/package.json').version"], {
@@ -502,7 +513,7 @@ export function createEngine(config, {
     const old = await originals(evidence);
     if (stopped(old.app) && old.app.State.ExitCode === 137) return false;
     if ((await image(evidence.previous, true)).Id !== evidence.oldImageId) return false;
-    const { db } = appSettings(ctx, old.app);
+    const { db } = await appSettings(ctx, old.app);
     validateCleanup(old.cleanup);
     const ledger = await migrationLedger(docker, ctx.postgres, db);
     const runner = await docker.container(runnerName(evidence.jobId));
@@ -524,7 +535,7 @@ export function createEngine(config, {
     const old = { app: await service("app"), cleanup: await service("cleanup") };
     const previousImage = await image(previous, true);
     checkOldImage(old, previousImage.Id, previous.image);
-    const { db, env } = appSettings(ctx, old.app);
+    const { db, env } = await appSettings(ctx, old.app);
     validateCleanup(old.cleanup);
     if (!healthy(old.app) || !running(old.cleanup)) throw new Error("Managed application services are unhealthy");
     const migrations = orderedMigrations(release);
@@ -545,8 +556,9 @@ export function createEngine(config, {
 
   async function pull(job, release) {
     const evidence = await record(job, release);
-    await context();
-    await oldAtRegisteredNames(evidence);
+    const ctx = await context();
+    const old = await oldAtRegisteredNames(evidence);
+    await appSettings(ctx, old.app);
     await ensureImageSpace(imageBudget(await image(evidence.previous, true)));
     await assertStorage();
     await docker.pull(evidence.target.image, platform);
@@ -571,14 +583,16 @@ export function createEngine(config, {
 
   async function drain(job) {
     const evidence = await record(job);
-    await context();
+    const ctx = await context();
+    const old = await oldAtRegisteredNames(evidence);
+    await appSettings(ctx, old.app);
     await targetImage(evidence);
     await quiesce(evidence);
   }
 
   async function backupRegistered(evidence, ctx) {
     const old = await assertQuiescent(evidence);
-    const { db, env } = appSettings(ctx, old.app);
+    const { db, env } = await appSettings(ctx, old.app);
     return withStore(env, async store => {
       const budget = await capacity(ctx, db, store);
       return createVerifiedBackup({
@@ -600,7 +614,7 @@ export function createEngine(config, {
     const oldImage = await image(previous, true);
     const old = { app: await service("app"), cleanup: await service("cleanup") };
     checkOldImage(old, oldImage.Id, previous.image);
-    const { db, env } = appSettings(ctx, old.app);
+    const { db, env } = await appSettings(ctx, old.app);
     validateCleanup(old.cleanup);
 
     let evidence;
@@ -652,7 +666,7 @@ export function createEngine(config, {
     const evidence = await record(job, release);
     const ctx = await context();
     const old = await assertQuiescent(evidence);
-    const { db } = appSettings(ctx, old.app);
+    const { db } = await appSettings(ctx, old.app);
     await verifyBackup(engine.backup.root, backupOptions(evidence), job.backup);
     await assertQuiescent(evidence);
     const target = await targetImage(evidence);
@@ -764,7 +778,7 @@ export function createEngine(config, {
     if (!matchSelection(current, job.rolledBack ? evidence.previous : evidence.target)) {
       throw new Error("Managed image selection has not been committed");
     }
-    const { db } = appSettings(ctx, pair.app);
+    const { db } = await appSettings(ctx, pair.app);
     validateCleanup(pair.cleanup);
     if (job.rolledBack) {
       if (!await safeToRollback(evidence, ctx)) throw new Error("Previous application cannot be safely restored");
@@ -812,7 +826,7 @@ export function createEngine(config, {
         const old = { app: await service("app"), cleanup: await service("cleanup") };
         if (current.version !== job.previousVersion || !healthy(old.app) || !running(old.cleanup)) return unsafe;
         checkOldImage(old, (await image(current, true)).Id, current.image);
-        appSettings(ctx, old.app);
+        await appSettings(ctx, old.app);
         validateCleanup(old.cleanup);
         if (step === "pull") {
           const evidence = await record(job, release);
@@ -860,7 +874,7 @@ export function createEngine(config, {
       }
       if (step === "migrate") {
         const old = await assertQuiescent(evidence);
-        const { db } = appSettings(ctx, old.app);
+        const { db } = await appSettings(ctx, old.app);
         const spec = migrationSpec(engine, installationId, evidence, db);
         const runner = assertMigration(await docker.container(runnerName(job.id)), runnerName(job.id),
           evidence.migration?.id, spec, evidence.targetImageId);

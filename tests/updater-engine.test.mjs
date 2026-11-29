@@ -482,10 +482,20 @@ test("image capacity is measured on every registered daemon filesystem, includin
   const { adapter, config, controls, calls, services, release, job } = await engineFixture(t);
   const contentPath = "/dev";
   const root = await statfs("/", { bigint: true });
-  const small = await statfs(contentPath, { bigint: true });
+  const small = await statfs(contentPath + "/shm", { bigint: true }).catch(error => {
+    if (["ENOENT", "ENOSYS", "ENOTDIR"].includes(error.code)) return null;
+    throw error;
+  });
+  if (!small) {
+    t.skip("Requires the Linux shared-memory fixture filesystem");
+    return;
+  }
   const rootBytes = root.bavail * root.bsize;
   const contentBytes = small.bavail * small.bsize;
-  assert.ok(rootBytes > contentBytes + 128n * 1024n ** 2n);
+  if (rootBytes <= contentBytes + 128n * 1024n ** 2n) {
+    t.skip("Requires a fixture filesystem with materially less free space than the test runner root");
+    return;
+  }
   // The old app's test image yields a pull estimate between these distinct
   // capacities without depending on the host's tmpfs size.
   controls.previousImageSize = Number((rootBytes + contentBytes) / 4n);
@@ -526,3 +536,30 @@ test("a disk substitution after verified backup prevents the migration container
   assert.ok(!calls.some(({ path }) => path === "/containers/create"));
   assert.equal(controls.migrationStart, 0);
 });
+
+
+for (const [role, source, mapping] of [
+  ["app-status", "/var/run", { type: "none", o: "bind" }],
+  ["app-storage", "/run", { type: "none", o: "rbind" }],
+  ["gateway-status", "/var", { type: "none", o: "bind" }],
+]) {
+  test(`a plain named ${role} mount is supported and a hidden host bind is rejected before mutations`, async t => {
+    const { engineFixture } = await import("./fixtures/updater-test-engine.mjs");
+    const { adapter, calls, controls, release, job, volumes } = await engineFixture(t, { namedVolumeRole: role });
+    const name = role === "app-storage" ? "fixture-shared-storage" : "fixture-shared-status";
+    const volume = volumes.get(name);
+    await adapter().preflight(job, release);
+    calls.length = 0;
+    volume.Options = { ...mapping, device: source };
+    await assert.rejects(adapter().preflight(job, release), /isolated.*volume|volume.*isolated/i);
+    assert.ok(calls.some(({ method, path }) => method === "GET" && path === "/volumes/" + name));
+    assert.ok(!calls.some(({ path }) => path === "/images/create" || path === "/containers/create" || path.endsWith("/stop")));
+
+    // A recognized attach-time volume name still does not authorize a pull
+    // after the registered volume object's backing changes.
+    await assert.rejects(adapter().pull(job, release), /isolated.*volume|volume.*isolated/i);
+    controls.maintenance = true;
+    await assert.rejects(adapter().drain(job), /isolated.*volume|volume.*isolated/i);
+    assert.ok(!calls.some(({ path }) => path === "/images/create" || path === "/containers/create" || path.endsWith("/stop")));
+  });
+}
