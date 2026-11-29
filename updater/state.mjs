@@ -1,11 +1,13 @@
 import { constants } from "node:fs";
 import { link, open, rename, unlink } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { compareVersions, parseReleasePublicKey, parseUtcTimestamp } from "./releases.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const isUuid = value => typeof value === "string" && UUID.test(value);
+export const REQUEST_RECEIPT_FILE = "request-receipts.json";
+export const MAX_REQUEST_RECEIPTS = 256;
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const fields = (value, names) => record(value) && Object.keys(value).length === names.length
   && names.every(name => Object.hasOwn(value, name));
@@ -82,24 +84,39 @@ export async function readJson(path, limit) {
   }
 }
 
+export class UnpublishedUpdateRequest extends Error {
+  constructor(cause) {
+    super("Update request was not published", { cause });
+    this.code = cause?.code;
+  }
+}
+
 async function writeJson(path, value, mode, exclusive) {
   const directory = dirname(path);
   const temporary = join(directory, "." + randomUUID() + ".tmp");
-  const handle = await open(temporary, "wx", 0o600);
+  let linked = false;
   try {
+    const handle = await open(temporary, "wx", 0o600);
     try {
-      await handle.writeFile(JSON.stringify(value) + "\n");
-      await handle.chmod(mode);
-      await handle.sync();
+      try {
+        await handle.writeFile(JSON.stringify(value) + "\n");
+        await handle.chmod(mode);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      if (exclusive) {
+        await link(temporary, path);
+        linked = true;
+      } else await rename(temporary, path);
     } finally {
-      await handle.close();
+      await unlink(temporary).catch(error => { if (error.code !== "ENOENT") throw error; });
     }
-    if (exclusive) await link(temporary, path);
-    else await rename(temporary, path);
-  } finally {
-    await unlink(temporary).catch(error => { if (error.code !== "ENOENT") throw error; });
+    await syncDirectory(directory);
+  } catch (error) {
+    if (exclusive && !linked) throw new UnpublishedUpdateRequest(error);
+    throw error;
   }
-  await syncDirectory(directory);
 }
 
 export async function atomicWriteJson(path, value, mode = 0o600) {
@@ -138,4 +155,31 @@ export async function readRequest(directory, name) {
   const request = validateRequest(await readJson(join(directory, name), 4096));
   if (id !== request.jobId) throw new Error("Request ID mismatch");
   return request;
+}
+
+export function requestFingerprint(value) {
+  const { command, jobId, actorUserId, targetVersion, targetJobId, statusTokenHash } = validateRequest(value);
+  // Server-assigned requestedAt can change across retries without changing the approval.
+  return createHash("sha256").update(JSON.stringify([
+    command, jobId, actorUserId, targetVersion ?? targetJobId ?? null, statusTokenHash ?? null,
+  ])).digest("hex");
+}
+
+export function validRequestReceipts(value) {
+  return record(value) && Object.keys(value).length <= MAX_REQUEST_RECEIPTS
+    && Object.entries(value).every(([id, digest]) => isUuid(id)
+      && typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest));
+}
+
+export async function readRequestReceipt(directory, installationId, jobId) {
+  let state;
+  try {
+    state = await readJson(join(directory, REQUEST_RECEIPT_FILE), 64 * 1024);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+  if (!fields(state, ["installationId", "receipts"]) || state.installationId !== installationId
+    || !validRequestReceipts(state.receipts)) throw new Error("Invalid request receipts");
+  return Object.hasOwn(state.receipts, jobId) ? state.receipts[jobId] : null;
 }

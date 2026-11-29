@@ -58,6 +58,11 @@ async function fixture(t) {
   await Promise.all([snapshot(), heartbeat()]);
   return {
     queue, snapshot, heartbeat,
+    receipt: (action, capability = token, actor = userId) => writeFile(join(statusRoot, "request-receipts.json"), JSON.stringify({
+      installationId,
+      receipts: { [action.jobId]: hash(JSON.stringify([action.command, action.jobId, actor,
+        action.targetVersion ?? action.targetJobId ?? null, capability ? hash(capability) : null])) },
+    })),
     eraseHeartbeat: () => unlink(join(statusRoot, "worker-health.json")),
     read: async id => JSON.parse(await readFile(join(queue, id + ".json"), "utf8")),
     route({ signedIn = true, active = true, admin = true, installed = true } = {}) {
@@ -170,7 +175,8 @@ test("missing bootstrap and unavailable or stale heartbeats preserve the running
 test("only sanitized signed-release and public job data leave the status directory", async t => {
   const f = await fixture(t);
   const activeJob = job({ message: "PRIVATE_MESSAGE", statusTokenHash: hash(token), actorUserId: userId });
-  await f.snapshot({ activeJob, statusTokenHash: hash(token), journal: "/private/journal" });
+  await f.snapshot({ activeJob, statusTokenHash: hash(token), requestReceipts: { [activeJob.id]: "fixture-private-receipt" },
+    journal: "/private/journal" });
   const response = await f.route().GET(request());
   assert.equal(response.status, 200);
   const body = await response.json();
@@ -180,7 +186,8 @@ test("only sanitized signed-release and public job data leave the status directo
   assert.equal(body.availableRelease.version, version);
   assert.equal(body.backupDirectory, "C:\\Backups");
   assert.equal(body.activeJob.id, activeJob.id);
-  assert.doesNotMatch(JSON.stringify(body), new RegExp([`actorUserId`, hash(token), token, "PRIVATE_MESSAGE", "/private/journal"].join("|")));
+  assert.doesNotMatch(JSON.stringify(body), new RegExp([`actorUserId`, hash(token), token, "PRIVATE_MESSAGE",
+    "fixture-private-receipt", "/private/journal"].join("|")));
 });
 
 test("unchecked, expired, failed and incomplete catalog checks cannot approve a release", async t => {
@@ -220,10 +227,54 @@ test("an exact compatible version is queued once and a conflicting reuse cannot 
 
   await f.snapshot({ activeJob: job({ id: action.jobId }) });
   await unlink(join(f.queue, action.jobId + ".json"));
+  await f.receipt(action);
   const processed = await route.POST(request(action));
   assert.equal(processed.status, 409);
   assert.equal((await processed.json()).code, "request-processed");
   assert.deepEqual(await readdir(f.queue), []);
+});
+
+test("consumed approval evidence binds its bearer and actor while a legacy job stays unconfirmed", async t => {
+  const f = await fixture(t);
+  const route = f.route();
+  const action = install();
+  await f.snapshot({ activeJob: job({ id: action.jobId }) });
+  const unsupported = await route.POST(request(action));
+  assert.equal(unsupported.status, 409);
+  assert.equal((await unsupported.json()).code, "request-status-unknown");
+  await f.receipt(action);
+  const wrongBearer = await route.POST(request(action, { capability: Buffer.alloc(32, 7).toString("base64url") }));
+  assert.equal(wrongBearer.status, 409);
+  assert.equal((await wrongBearer.json()).code, "request-rejected");
+  await f.receipt(action, token, randomUUID());
+  const wrongActor = await route.POST(request(action));
+  assert.equal(wrongActor.status, 409);
+  assert.equal((await wrongActor.json()).code, "request-rejected");
+  assert.deepEqual(await readdir(f.queue), []);
+});
+
+test("the exact queued approval is acknowledged even when a competing job appears and readiness changes", async t => {
+  const f = await fixture(t);
+  const route = f.route();
+  const action = install();
+  assert.equal((await route.POST(request(action))).status, 202);
+  const original = await f.read(action.jobId);
+  await f.snapshot({ activeJob: job(), availableRelease: null });
+  const queued = await route.POST(request(action));
+  assert.equal(queued.status, 202);
+  assert.deepEqual(await queued.json(), { jobId: action.jobId });
+  await f.eraseHeartbeat();
+  assert.equal((await route.POST(request(action))).status, 202);
+  assert.deepEqual(await f.read(action.jobId), original);
+  assert.deepEqual(await readdir(f.queue), [action.jobId + ".json"]);
+});
+
+test("a missing queue directory reports definite rejection before publication", async t => {
+  const f = await fixture(t);
+  await rm(f.queue, { recursive: true });
+  const reply = await f.route().POST(request(install()));
+  assert.equal(reply.status, 503);
+  assert.equal((await reply.json()).code, "request-rejected");
 });
 
 test("an active competing job, a changed target, and an absent watch target are definitive conflicts", async t => {

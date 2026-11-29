@@ -1,4 +1,5 @@
 const STORAGE_KEY = "enderchest.update-progress.v1";
+const SUBMISSION_KEY = "enderchest.update-submission.v1";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const CAPABILITY = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const VERSION = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
@@ -31,10 +32,13 @@ const MESSAGES = new Set([
 ]);
 
 /** @typedef {{jobId: string, token: string, requestedAt: number, observed: boolean, command?: "install" | "watch"}} StatusCapability */
+/** @typedef {{command:"install", jobId:string, targetVersion:string} | {command:"watch", jobId:string, targetJobId:string}} TrackedRequest */
+/** @typedef {{request: TrackedRequest, capability: StatusCapability}} UpdateSubmission */
 /** @typedef {import("../app/lib/updates").UpdateJob} UpdateJob */
 /** @typedef {{state: "waiting" | "denied" | "unavailable"} | {state: "job", job: UpdateJob}} Progress */
 
 export const progressMessages = {
+  unconfirmed: "The update request result is unknown.",
   waiting: "Waiting for the updater to publish progress.",
   denied: "Progress access expired or was revoked.",
   unavailable: "Progress is temporarily unavailable. Trying again.",
@@ -57,15 +61,20 @@ export function newStatusCapability(jobId, command) {
 }
 
 /** @returns {StatusCapability | null} */
+function statusCapability(record) {
+  if (record && typeof record.jobId === "string" && UUID.test(record.jobId)
+      && typeof record.token === "string" && CAPABILITY.test(record.token)
+      && Number.isSafeInteger(record.requestedAt) && typeof record.observed === "boolean") {
+    const { jobId, token, requestedAt, observed, command } = record;
+    return { jobId, token, requestedAt, observed, ...((command === "install" || command === "watch") && { command }) };
+  }
+  return null;
+}
+
+/** @returns {StatusCapability | null} */
 export function restoreStatusCapability() {
   try {
-    const record = JSON.parse(sessionStorage.getItem(STORAGE_KEY) ?? "null");
-    if (record && typeof record.jobId === "string" && UUID.test(record.jobId)
-        && typeof record.token === "string" && CAPABILITY.test(record.token)
-        && Number.isSafeInteger(record.requestedAt) && typeof record.observed === "boolean") {
-      const { jobId, token, requestedAt, observed, command } = record;
-      return { jobId, token, requestedAt, observed, ...((command === "install" || command === "watch") && { command }) };
-    }
+    return statusCapability(JSON.parse(sessionStorage.getItem(STORAGE_KEY) ?? "null"));
   } catch { /* Storage can be disabled in the browser. */ }
   return null;
 }
@@ -74,6 +83,45 @@ export function restoreStatusCapability() {
 export function storeStatusCapability(capability) {
   if (capability) sessionStorage.setItem(STORAGE_KEY, JSON.stringify(capability));
   else sessionStorage.removeItem(STORAGE_KEY);
+}
+
+/** @returns {UpdateSubmission | null} */
+export function restoreUpdateSubmission() {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(SUBMISSION_KEY) ?? "null");
+    const capability = statusCapability(value?.capability);
+    if (!capability || typeof value.request?.jobId !== "string" || !UUID.test(value.request.jobId)) return null;
+    const { jobId, command, targetVersion, targetJobId } = value.request;
+    if (command === "install" && command === capability.command && jobId === capability.jobId
+        && typeof targetVersion === "string" && VERSION.test(targetVersion)) {
+      return { request: { jobId, command, targetVersion }, capability };
+    }
+    if (command === "watch" && command === capability.command && jobId !== capability.jobId && targetJobId === capability.jobId) {
+      return { request: { jobId, command, targetJobId }, capability };
+    }
+  } catch { /* Storage can be disabled in the browser. */ }
+  return null;
+}
+
+/** @param {UpdateSubmission} submission */
+export function storeUpdateSubmission(submission) {
+  sessionStorage.setItem(SUBMISSION_KEY, JSON.stringify(submission));
+}
+
+/** @param {UpdateSubmission} submission */
+export function discardUpdateSubmission(submission) {
+  if (restoreUpdateSubmission()?.capability.token !== submission.capability.token) return false;
+  sessionStorage.removeItem(SUBMISSION_KEY);
+  return true;
+}
+
+/** @param {UpdateSubmission} submission */
+export function acknowledgeUpdateSubmission(submission, observed = false) {
+  if (restoreUpdateSubmission()?.capability.token !== submission.capability.token) return null;
+  const capability = { ...submission.capability, observed };
+  storeStatusCapability(capability);
+  sessionStorage.removeItem(SUBMISSION_KEY);
+  return capability;
 }
 
 /** @param {string} jobId @returns {UpdateJob} */
@@ -144,14 +192,26 @@ export function trackUpdateProgress(capability, onProgress) {
 // The gateway serves this module from its reserved path while the app is down.
 if (typeof document !== "undefined") {
   const output = document.getElementById("ender-maintenance-progress");
-  const capability = output && restoreStatusCapability();
-  if (capability) {
-    const stop = trackUpdateProgress(capability, progress => {
+  if (output) {
+    const held = restoreStatusCapability();
+    const submission = restoreUpdateSubmission();
+    const show = progress => {
       output.hidden = false;
       output.textContent = progress.state === "job"
         ? "Version " + progress.job.targetVersion + " · " + phaseLabels[progress.job.phase]
         : progressMessages[progress.state];
+    };
+    const stopHeld = held && trackUpdateProgress(held, show);
+    let observed = false;
+    const stopCandidate = submission && trackUpdateProgress(submission.capability, progress => {
+      if (progress.state === "job" && !observed) {
+        observed = true;
+        stopHeld?.();
+        try { acknowledgeUpdateSubmission(submission, true); } catch { /* This tab can still display the job. */ }
+      }
+      if (observed) show(progress);
+      else if (!held) show({ state: "unconfirmed" });
     });
-    window.addEventListener("pagehide", stop, { once: true });
+    window.addEventListener("pagehide", () => { stopHeld?.(); stopCandidate?.(); }, { once: true });
   }
 }

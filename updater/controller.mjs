@@ -9,7 +9,10 @@ import { MANUAL_BACKUP_FILE } from "./engine-registration.mjs";
 import { STEPS, hasSignedMigrations, isVerifiedBackup, validActiveJob, validHistoryJob } from "./job-validation.mjs";
 import { DAY_MS, RETRY_MS, WARNING_MS, selectUpdate, updateDeadline } from "./policy.mjs";
 import { clockMilliseconds, compareVersions, parseUtcTimestamp, verifyCatalog } from "./releases.mjs";
-import { atomicWriteJson, enqueueRequest, readJson, readRequest, syncDirectory, validateConfig } from "./state.mjs";
+import {
+  atomicWriteJson, enqueueRequest, MAX_REQUEST_RECEIPTS, readJson, readRequest, REQUEST_RECEIPT_FILE,
+  requestFingerprint, syncDirectory, validateConfig, validRequestReceipts,
+} from "./state.mjs";
 
 const MAX_HISTORY = 50;
 const MAX_GRANTS = 8;
@@ -84,7 +87,7 @@ function newState(config) {
     format: 1, installationId: config.installationId, currentVersion: config.currentVersion,
     activeJob: null, history: [], observedReleases: {}, catalogEvidence: {},
     checkedAt: null, lastCheckAttempt: null, lastCheckError: null, maxClock: null,
-    retryAfter: null, blockedAutomatic: {}, consumed: {},
+    retryAfter: null, blockedAutomatic: {}, consumed: {}, requestReceipts: {},
   };
 }
 
@@ -104,6 +107,11 @@ async function loadJournal(path, catalogs, config) {
     || Object.keys(state.observedReleases).length > MAX_OBSERVED_RELEASES
     || Object.keys(state.catalogEvidence).length !== Object.keys(state.observedReleases).length) {
     throw new Error("Invalid updater journal");
+  }
+  if (state.requestReceipts === undefined) state.requestReceipts = {};
+  if (!validRequestReceipts(state.requestReceipts)
+    || Object.keys(state.requestReceipts).some(id => state.consumed[id] !== true)) {
+    throw new Error("Invalid updater request receipts");
   }
   compareVersions(state.currentVersion, state.currentVersion);
   const verified = new Map();
@@ -385,6 +393,7 @@ export async function createController(input, { engine, clock = Date.now, fetchC
 
     async function save(now) {
       await saveJournalAndAuth();
+      await publish(REQUEST_RECEIPT_FILE, { installationId: config.installationId, receipts: state.requestReceipts });
       // Publish the fail-closed notice before taking any maintenance step.
       await publish("public-notice.json", makeNotice(state.activeJob));
       await publish("snapshot.json", makeSnapshot(state, config, now));
@@ -570,8 +579,10 @@ export async function createController(input, { engine, clock = Date.now, fetchC
 
       pruneExpiredGrants(state);
       const canGrant = !clockRegressed(state, now);
+      const receipts = Object.entries(state.requestReceipts);
       for (const request of pending) {
         state.consumed[request.jobId] = true;
+        receipts.push([request.jobId, requestFingerprint(request)]);
         if (request.command === "watch") {
           if (canGrant) grantWatch(state, request, now);
           continue;
@@ -592,6 +603,7 @@ export async function createController(input, { engine, clock = Date.now, fetchC
           state.activeJob = job;
         }
       }
+      if (pending.length) state.requestReceipts = Object.fromEntries(receipts.slice(-MAX_REQUEST_RECEIPTS));
 
       if (canStart() && !state.activeJob && fresh) {
         const { ready: target } = releaseChoices(state, config, now);
@@ -635,6 +647,7 @@ export async function createController(input, { engine, clock = Date.now, fetchC
     try {
       await atomicWriteJson(join(status, "public-notice.json"), { maintenance: true, startsAt: null }, 0o644);
       await atomicWriteJson(join(status, "status-auth.json"), {}, 0o644);
+      await atomicWriteJson(join(status, REQUEST_RECEIPT_FILE), { installationId: config.installationId, receipts: {} }, 0o644);
     } catch { /* Keep the original journal failure. */ }
     finally { await lock.close(); }
     throw error;

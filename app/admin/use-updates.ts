@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, ApiError } from "@/app/lib/client-api";
 import type { UpdatesSnapshot } from "@/app/lib/updates";
 import {
-  newStatusCapability, newUpdateId, restoreStatusCapability, storeStatusCapability, trackUpdateProgress,
+  acknowledgeUpdateSubmission, discardUpdateSubmission, newStatusCapability, newUpdateId,
+  restoreStatusCapability, restoreUpdateSubmission, storeUpdateSubmission, trackUpdateProgress,
 } from "@/updater/browser-status.mjs";
-import type { Progress, StatusCapability } from "@/updater/browser-status.mjs";
+import type { Progress, StatusCapability, UpdateSubmission } from "@/updater/browser-status.mjs";
 
 const UPDATES_API = "/api/admin/updates";
 type Action = { command: "check" } | { command: "install"; targetVersion: string } | { command: "watch"; targetJobId: string };
@@ -19,11 +20,15 @@ export function useUpdates(refreshSignal: number) {
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
   const [capability, setCapability] = useState<StatusCapability | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState<UpdateSubmission | null>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
   const [progressJobId, setProgressJobId] = useState<string | null>(null);
 
   useEffect(() => {
-    const timer = setTimeout(() => setCapability(restoreStatusCapability()), 0);
+    const timer = setTimeout(() => {
+      setCapability(restoreStatusCapability());
+      setUnconfirmed(restoreUpdateSubmission());
+    }, 0);
     return () => clearTimeout(timer);
   }, []);
 
@@ -34,6 +39,26 @@ export function useUpdates(refreshSignal: number) {
       setProgress(value);
     });
   }, [capability]);
+
+  const acknowledge = useCallback((submission: UpdateSubmission, confirmedProgress?: Progress) => {
+    try {
+      const accepted = acknowledgeUpdateSubmission(submission, confirmedProgress?.state === "job");
+      if (!accepted) return;
+      setCapability(accepted);
+      setProgressJobId(confirmedProgress ? accepted.jobId : null);
+      setProgress(confirmedProgress ?? null);
+      setUnconfirmed(null);
+    } catch {
+      setActionError("Could not save the confirmed request in this tab.");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!unconfirmed) return;
+    return trackUpdateProgress(unconfirmed.capability, result => {
+      if (result.state === "job") acknowledge(unconfirmed, result);
+    });
+  }, [acknowledge, unconfirmed]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -64,44 +89,44 @@ export function useUpdates(refreshSignal: number) {
     };
   }, [refreshSignal, revision]);
 
-  async function submit(action: Action) {
-    if (busy) return;
+  async function submit(action: Action, retry?: UpdateSubmission) {
+    if (busy || (unconfirmed && action.command !== "check" && !retry)) return;
     setBusy(true);
     setActionError("");
     setActionNote("");
-    const previous = restoreStatusCapability();
-    const previousProgress = previous?.jobId === progressJobId ? progress : null;
-    let requested: StatusCapability | null = null;
+    let submission = retry;
     try {
-      const jobId = newUpdateId();
-      if (action.command !== "check") {
-        requested = newStatusCapability(action.command === "install" ? jobId : action.targetJobId, action.command);
-        try { storeStatusCapability(requested); } catch {
+      const jobId = retry?.request.jobId ?? newUpdateId();
+      if (action.command !== "check" && !submission) {
+        submission = { request: { ...action, jobId },
+          capability: newStatusCapability(action.command === "install" ? jobId : action.targetJobId, action.command) };
+        try { storeUpdateSubmission(submission); } catch {
           setActionError("Allow session storage in this browser to keep update progress available during maintenance.");
           return;
         }
-        setCapability(requested);
-        setProgressJobId(null);
-        setProgress(null);
+        setUnconfirmed(submission);
       }
-      await api<{ jobId: string }>(UPDATES_API, {
-        method: "POST", body: JSON.stringify({ ...action, jobId }),
-        headers: requested ? { authorization: "Bearer " + requested.token } : undefined,
+      const result = await api<{ jobId: string }>(UPDATES_API, {
+        method: "POST", body: JSON.stringify(submission?.request ?? { ...action, jobId }),
+        headers: submission ? { authorization: "Bearer " + submission.capability.token } : undefined,
         signal: AbortSignal.timeout(8000),
       });
-      if (action.command === "check") setActionNote("Update check requested.");
+      if (result.jobId !== jobId) throw new Error("Unconfirmed request acknowledgment");
+      if (submission) acknowledge(submission);
+      else setActionNote("Update check requested.");
     } catch (error) {
       if (error instanceof ApiError && (error.status < 500 || error.code === "request-rejected")) {
-        const keepTracking = error.status === 409
-          && (error.code === "request-processed" || error.code === "request-status-unknown");
-        if (requested && !keepTracking) {
-          try { storeStatusCapability(previous); } catch { /* The API rejected the request. */ }
-          setCapability(previous);
-          setProgressJobId(previousProgress ? previous?.jobId ?? null : null);
-          setProgress(previousProgress);
+        if (submission && error.code === "request-processed") {
+          acknowledge(submission);
+          setActionNote(error.message);
+        } else if (error.code !== "request-status-unknown" || !submission) {
+          if (submission) {
+            try { discardUpdateSubmission(submission); } catch { /* Keep the held grant. */ }
+            setUnconfirmed(null);
+          }
+          setActionError(error.message);
         }
-        setActionError(error.message);
-      } else {
+      } else if (!submission) {
         setActionError("The request result is unknown. Update status will refresh automatically.");
       }
     } finally {
@@ -111,7 +136,8 @@ export function useUpdates(refreshSignal: number) {
   }
 
   return {
-    snapshot, readError, actionError, actionNote, busy, submit,
+    snapshot, readError, actionError, actionNote, busy, submit, unconfirmed: unconfirmed?.request ?? null,
+    retry: () => { if (unconfirmed) void submit(unconfirmed.request, unconfirmed); },
     trackedJobId: capability?.jobId ?? null,
     trackedCommand: capability?.command,
     progress: capability?.jobId === progressJobId ? progress : null,

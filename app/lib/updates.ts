@@ -7,7 +7,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import appPackage from "@/package.json";
 import { DAY_MS, RETRY_MS } from "@/updater/policy.mjs";
 import { compareVersions, parseUtcTimestamp } from "@/updater/releases.mjs";
-import { enqueueRequest, isTimeZone, isUuid, readJson, readRequest } from "@/updater/state.mjs";
+import {
+  enqueueRequest, isTimeZone, isUuid, readJson, readRequest, readRequestReceipt, requestFingerprint,
+  syncDirectory, UnpublishedUpdateRequest,
+} from "@/updater/state.mjs";
 import { readStatusSnapshot, redactJob } from "@/updater/public-status.mjs";
 
 const UPDATE_ROOT = "/var/lib/enderchest";
@@ -186,57 +189,80 @@ function conflict(error: string, code: QueueOutcome = "request-rejected"): Queue
   return { status: 409, error, code };
 }
 
+function uncertainRequest(): QueueResponse {
+  return conflict("Could not confirm the existing update request.", "request-status-unknown");
+}
+
+async function requestEvidence(installationId: string, jobId: string, fingerprint: string): Promise<QueueResponse | null> {
+  let unreadable = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const existing = await readRequest(REQUESTS_ROOT, jobId + ".json");
+      if (requestFingerprint(existing) !== fingerprint) return conflict("This update request ID is already in use.");
+      // Another submitter may have linked the record but not yet synced it.
+      await syncDirectory(REQUESTS_ROOT);
+      return { status: 202, jobId };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
+      unreadable = true;
+      // A publisher briefly holds two links before the queue record can be read.
+      await delay(10);
+    }
+  }
+  try {
+    // The worker publishes its durable receipt before unlinking the queue record.
+    const recorded = await readRequestReceipt(STATUS_ROOT, installationId, jobId);
+    if (recorded === fingerprint) return conflict("This update request ID has already been processed.", "request-processed");
+    if (recorded !== null) return conflict("This update request ID is already in use.");
+  } catch {
+    return uncertainRequest();
+  }
+  return unreadable ? uncertainRequest() : null;
+}
+
 export async function requestUpdate(body: unknown, authorization: string | null, actorUserId: string): Promise<QueueResponse> {
   const action = parseAction(body);
   if (!action) return { status: 400, error: "Invalid update request." };
   const statusTokenHash = action.command === "check" ? null : capabilityHash(authorization);
   if (action.command !== "check" && !statusTokenHash) return { status: 400, error: "Invalid status capability." };
 
+  const request = { ...action, actorUserId, requestedAt: new Date().toISOString(),
+    ...(statusTokenHash && { statusTokenHash }) };
+  const fingerprint = requestFingerprint(request);
+  const installationId = env.ENDER_UPDATE_INSTALLATION_ID;
+  const evidence = () => typeof installationId === "string" && isUuid(installationId)
+    ? requestEvidence(installationId, action.jobId, fingerprint) : Promise.resolve(null);
+  const existing = await evidence();
+  if (existing) return existing;
+
   const snapshot = await readUpdates();
-  if (snapshot.availability !== "ready") {
-    return { status: 503, error: snapshot.message ?? UNAVAILABLE_MESSAGE, code: "request-rejected" };
-  }
   const { activeJob, history } = snapshot;
   const processed = activeJob?.id === action.jobId ? activeJob : history.find(job => job.id === action.jobId);
   if (processed) {
-    if (action.command === "install" && processed.trigger === "administrator" && processed.targetVersion === action.targetVersion) {
-      return conflict("This update request ID has already been processed.", "request-processed");
-    }
-    return conflict("This update request ID is already in use.");
+    return await evidence() ?? (action.command === "install" && processed.trigger === "administrator"
+      && processed.targetVersion === action.targetVersion ? uncertainRequest() : conflict("This update request ID is already in use."));
+  }
+  if (snapshot.availability !== "ready") {
+    return await evidence() ?? { status: 503, error: snapshot.message ?? UNAVAILABLE_MESSAGE, code: "request-rejected" };
   }
   if (action.command === "install") {
-    if (activeJob) return conflict("An update is already in progress.");
+    if (activeJob) return await evidence() ?? conflict("An update is already in progress.");
     if (snapshot.catalogStatus !== "checked" || snapshot.availableRelease?.version !== action.targetVersion) {
-      return conflict("Check for updates and confirm the currently available version.");
+      return await evidence() ?? conflict("Check for updates and confirm the currently available version.");
     }
   }
   if (action.command === "watch" && activeJob?.id !== action.targetJobId && !history.some(job => job.id === action.targetJobId)) {
-    return conflict("That update job is no longer available.");
+    return await evidence() ?? conflict("That update job is no longer available.");
   }
 
-  const request = { ...action, actorUserId, requestedAt: new Date().toISOString(),
-    ...(statusTokenHash && { statusTokenHash }) };
   try {
     await enqueueRequest(REQUESTS_ROOT, request);
   } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code !== "EEXIST") return { status: 503, error: UNAVAILABLE_MESSAGE };
-
-    // Exclusive publish briefly links both the temporary and final names.
-    // Retry that read before deciding whether this is the same submission.
-    let existing;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        existing = await readRequest(REQUESTS_ROOT, action.jobId + ".json");
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
-        await delay(10);
-      }
-    }
-    if (!existing) return conflict("Could not confirm the existing update request.", "request-status-unknown");
-    if (Object.entries(request).some(([key, value]) => key !== "requestedAt" && existing[key] !== value)) {
-      return conflict("This update request ID is already in use.");
-    }
+    const reconciled = await evidence();
+    if (reconciled) return reconciled;
+    if ((cause as NodeJS.ErrnoException).code === "EEXIST") return uncertainRequest();
+    return { status: 503, error: UNAVAILABLE_MESSAGE,
+      ...(cause instanceof UnpublishedUpdateRequest && { code: "request-rejected" as const }) };
   }
   return { status: 202, jobId: action.jobId };
 }

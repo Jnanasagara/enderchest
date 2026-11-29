@@ -67,7 +67,8 @@ function UpdateProgress({ job, progress, timeZone }: { job: UpdateJob | null; pr
 }
 
 export default function UpdatesDashboard({ refreshSignal }: { refreshSignal: number }) {
-  const { snapshot, readError, actionError, actionNote, busy, submit, trackedJobId, trackedCommand, progress } = useUpdates(refreshSignal);
+  const { snapshot, readError, actionError, actionNote, busy, submit, unconfirmed, retry,
+    trackedJobId, trackedCommand, progress } = useUpdates(refreshSignal);
   const [confirmation, setConfirmation] = useState<string | null>(null);
   const ready = !readError && snapshot?.availability === "ready";
   const latest = snapshot?.latestRelease;
@@ -81,8 +82,8 @@ export default function UpdatesDashboard({ refreshSignal }: { refreshSignal: num
     : trackedProgress ?? (!active && !finished && trackedJobId ? { state: "waiting" } as const : null);
   const shownJob = trackedProgress?.state === "job" ? trackedProgress.job : active ?? finished;
   const waitingForApproval = trackedCommand !== "watch" && shownProgress?.state === "waiting";
-  const canInstall = ready && snapshot.catalogStatus === "checked" && !!available && !active && !waitingForApproval;
-  const canWatch = ready && active && (active.id !== trackedJobId || progress?.state === "denied");
+  const canInstall = ready && snapshot.catalogStatus === "checked" && !!available && !active && !waitingForApproval && !unconfirmed;
+  const canWatch = ready && active && !unconfirmed && (active.id !== trackedJobId || progress?.state === "denied");
 
   return <div className="host-dashboard updates-dashboard">
     {readError && <div className="alert error update-feedback" role="alert">{readError}</div>}
@@ -139,6 +140,12 @@ export default function UpdatesDashboard({ refreshSignal }: { refreshSignal: num
           onClick={() => void submit({ command: "watch", targetJobId: active.id })}>Track progress during maintenance</button>}
       </div>
       <UpdateProgress job={shownJob} progress={shownProgress} timeZone={timeZone} />
+      {unconfirmed && <div className="update-release-action">
+        <p role="status">{busy ? "Confirming the update request…" : progressMessages.unconfirmed}</p>
+        <button className="secondary-button" disabled={busy || !snapshot || !!readError} onClick={retry}>
+          {unconfirmed.command === "install" ? `Retry v${unconfirmed.targetVersion} approval` : "Retry progress request"}
+        </button>
+      </div>}
     </section>
 
     <section className="host-section" aria-labelledby="updates-history">

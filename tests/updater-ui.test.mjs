@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,7 @@ import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import { createGateway } from "../updater/gateway.mjs";
 import { initializeGatewayState } from "../updater/gateway-state.mjs";
-import { atomicWriteJson } from "../updater/state.mjs";
+import { atomicWriteJson, enqueueRequest, readRequest } from "../updater/state.mjs";
 
 const iso = value => new Date(value).toISOString();
 const storageKey = "enderchest.update-progress.v1";
@@ -24,7 +24,7 @@ async function listen(server) {
   return "http://127.0.0.1:" + server.address().port;
 }
 
-async function fixture(t) {
+async function fixture(t, { persistQueue = false } = {}) {
   const bundle = await build({
     stdin: {
       contents: `
@@ -45,7 +45,9 @@ async function fixture(t) {
   const css = await readFile("app/globals.css");
   const root = await mkdtemp(join(tmpdir(), "ender-update-browser-"));
   const [statusRoot, stateRoot] = ["status", "gateway"].map(name => join(root, name));
+  const requests = join(root, "requests");
   const installationId = randomUUID();
+  const actorUserId = randomUUID();
   const now = Date.now();
   const version = "0.1.6";
   const release = {
@@ -61,6 +63,7 @@ async function fixture(t) {
   };
   const posts = [];
   let conflict = null;
+  let dropNextResponse = false;
   const backend = createServer(async (req, res) => {
     if (req.url === "/api/admin/updates") {
       res.setHeader("content-type", "application/json");
@@ -69,6 +72,22 @@ async function fixture(t) {
         for await (const chunk of req) chunks.push(chunk);
         const body = JSON.parse(Buffer.concat(chunks));
         posts.push({ body, headers: req.headers });
+        if (persistQueue) {
+          const entry = { ...body, actorUserId, requestedAt: iso(Date.now()),
+            statusTokenHash: createHash("sha256").update(req.headers.authorization.slice(7)).digest("hex") };
+          try {
+            await enqueueRequest(requests, entry);
+          } catch (error) {
+            if (error.code !== "EEXIST") throw error;
+            const original = await readRequest(requests, entry.jobId + ".json");
+            assert.deepEqual(original, { ...entry, requestedAt: original.requestedAt });
+          }
+          if (dropNextResponse) {
+            dropNextResponse = false;
+            res.destroy();
+            return;
+          }
+        }
         res.statusCode = conflict ? 409 : 202;
         res.end(JSON.stringify(conflict ?? { jobId: body.jobId }));
       } else {
@@ -103,7 +122,7 @@ async function fixture(t) {
     await gateway?.closeGateway();
     await rm(root, { recursive: true, force: true });
   });
-  await Promise.all([mkdir(statusRoot), mkdir(stateRoot)]);
+  await Promise.all([mkdir(statusRoot), mkdir(stateRoot), mkdir(requests)]);
   await initializeGatewayState(stateRoot);
   const put = (file, data) => atomicWriteJson(join(statusRoot, file), data);
   const notice = (maintenance, startsAt = null) => put("public-notice.json", { maintenance, startsAt });
@@ -119,6 +138,8 @@ async function fixture(t) {
   browser = await chromium.launch({ executablePath: browserPath, headless: true });
   return {
     browser, base, now, version, notice, posts, setSnapshot, setConflict: value => { conflict = value; },
+    dropNextResponse: () => { dropNextResponse = true; },
+    queued: () => readdir(requests),
     setGrant: (jobId, token) => put("status-auth.json", token ? {
       [jobId]: [{ hash: createHash("sha256").update(token).digest("hex"), expiresAt: iso(now + 72 * 3_600_000) }],
     } : {}),
@@ -374,4 +395,90 @@ test("deadline and history start use the configured host zone even in a differen
   await visible(history.getByText("Deadline", { exact: true }));
   assert.match(await history.locator(`time[datetime="${started}"]`).innerText(), /2:22\s*PM/);
   assert.match(await history.locator(`time[datetime="${deadline}"]`).innerText(), /1:20\s*PM/);
+});
+
+for (const loss of ["before enqueue", "after enqueue"]) {
+  test(`an approval response lost ${loss} can retry its original request after reload`, {
+    skip: !browserPath && "A local Chromium browser is required", timeout: 35_000,
+  }, async t => {
+    const f = await fixture(t, { persistQueue: true });
+    const token = randomBytes(32).toString("base64url");
+    const prior = { id: randomUUID(), targetVersion: "0.1.5", trigger: "administrator", phase: "completed",
+      createdAt: iso(f.now - 86_400_000), updatedAt: iso(f.now) };
+    const held = { jobId: prior.id, token, requestedAt: f.now, observed: true };
+    await Promise.all([f.setSnapshot({ history: [prior] }), f.setGrant(prior.id, token)]);
+    const page = await f.browser.newPage();
+    await page.addInitScript(({ key, held }) => {
+      if (!sessionStorage.getItem(key)) sessionStorage.setItem(key, JSON.stringify(held));
+    }, { key: storageKey, held });
+    await page.clock.install({ time: new Date(f.now) });
+    let firstAttempt;
+    if (loss === "before enqueue") {
+      await page.route("**/api/admin/updates", async route => {
+        if (route.request().method() !== "POST" || firstAttempt) return route.continue();
+        firstAttempt = { body: route.request().postDataJSON(), authorization: route.request().headers().authorization };
+        return route.abort("failed");
+      });
+    } else {
+      f.dropNextResponse();
+    }
+    await page.goto(f.base + "/admin");
+    await page.getByRole("button", { name: "Updates", exact: true }).click();
+    await visible(page.locator(".update-job-status").getByText("Completed", { exact: true }));
+    await page.getByRole("button", { name: "Update now", exact: true }).click();
+    await page.getByRole("button", { name: "Install v0.1.6", exact: true }).click();
+    await visible(page.getByText(/request result is unknown/i));
+    if (loss === "after enqueue") firstAttempt = { body: f.posts[0].body, authorization: f.posts[0].headers.authorization };
+    assert.deepEqual(await f.queued(), loss === "before enqueue" ? [] : [firstAttempt.body.jobId + ".json"]);
+    await page.clock.fastForward(35_000);
+    await page.reload();
+    await page.getByRole("button", { name: "Updates", exact: true }).click();
+    const retry = page.getByRole("button", { name: "Retry v0.1.6 approval", exact: true });
+    await visible(retry);
+    await visible(page.getByText(/request result is unknown/i));
+    assert.deepEqual(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), storageKey), held);
+    const [reply] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith("/api/admin/updates") && response.request().method() === "POST"),
+      retry.click(),
+    ]);
+    assert.equal(reply.status(), 202);
+    await visible(page.getByText(/waiting for the updater/i));
+    const retried = f.posts.at(-1);
+    assert.deepEqual(retried.body, firstAttempt.body);
+    assert.equal(retried.headers.authorization, firstAttempt.authorization);
+    assert.equal(retried.headers["x-csrf-token"], "fixture");
+    assert.deepEqual(await f.queued(), [firstAttempt.body.jobId + ".json"]);
+    assert.equal(f.posts.length, loss === "before enqueue" ? 1 : 2);
+  });
+}
+
+test("an unconfirmed install can gain protected status on the read-only maintenance page without a retry", {
+  skip: !browserPath && "A local Chromium browser is required", timeout: 35_000,
+}, async t => {
+  const f = await fixture(t, { persistQueue: true });
+  const page = await f.browser.newPage();
+  await page.clock.install({ time: new Date(f.now) });
+  f.dropNextResponse();
+  await page.goto(f.base + "/admin");
+  await page.getByRole("button", { name: "Updates", exact: true }).click();
+  await page.getByRole("button", { name: "Update now", exact: true }).click();
+  await page.getByRole("button", { name: "Install v0.1.6", exact: true }).click();
+  await visible(page.getByText(/request result is unknown/i));
+  const { body, headers } = f.posts[0];
+  const token = headers.authorization.slice(7);
+  await f.notice(true);
+  await f.stopApp();
+  assert.equal((await page.reload()).status(), 503);
+  await visible(page.getByText(/request result is unknown/i));
+  assert.equal(await page.getByRole("button", { name: /retry/i }).count(), 0);
+  await page.clock.fastForward(35_000);
+  await Promise.all([f.setGrant(body.jobId, token), f.setSnapshot({
+    activeJob: { id: body.jobId, targetVersion: f.version, trigger: "administrator", phase: "backup",
+      createdAt: iso(f.now), updatedAt: iso(f.now) },
+  })]);
+  await page.clock.runFor(11_000);
+  await visible(page.getByText(/creating and verifying backup/i));
+  assert.equal(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)).observed, storageKey), true);
+  assert.equal(f.posts.length, 1);
+  assert.doesNotMatch(page.url() + await page.content(), new RegExp(token));
 });

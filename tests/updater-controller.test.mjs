@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
-import { link, mkdtemp, readFile, rm, readdir, symlink, truncate, unlink, writeFile } from "node:fs/promises";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { link, mkdir, mkdtemp, readFile, rm, readdir, symlink, truncate, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
@@ -491,4 +491,58 @@ test("history projects the original signed deadline, job start, and configured h
   const rejected = snapshot.history.find(job => job.id === unknown.jobId);
   assert.equal(rejected.phase, "failed");
   assert.equal(Object.hasOwn(rejected, "deadline"), false);
+});
+
+test("consumed queue receipts preserve exact identity after file removal and journal restart", async t => {
+  const f = await fixture(t);
+  const request = f.request();
+  await f.controller.submit(request);
+  await f.until(snapshot => snapshot.activeJob?.id === request.jobId);
+  assert.deepEqual(await readdir(f.config.paths.requests), []);
+  const receiptFile = join(f.config.paths.status, "request-receipts.json");
+  const digest = createHash("sha256").update(JSON.stringify([
+    "install", request.jobId, request.actorUserId, request.targetVersion, request.statusTokenHash,
+  ])).digest("hex");
+  const expected = { installationId: f.config.installationId, receipts: { [request.jobId]: digest } };
+  assert.deepEqual(await json(receiptFile), expected);
+  await f.restart();
+  assert.deepEqual(await json(receiptFile), expected);
+  assert.doesNotMatch(JSON.stringify(await f.controller.snapshot()), new RegExp(digest));
+});
+
+test("receipt publication failure leaves the exact queue file until restart republishes its durable receipt", async t => {
+  const f = await fixture(t);
+  const request = f.request();
+  const receiptPath = join(f.config.paths.status, "request-receipts.json");
+  await unlink(receiptPath);
+  await mkdir(receiptPath);
+  await f.controller.submit(request);
+  await assert.rejects(f.controller.tick(), { code: "EISDIR" });
+  const state = await json(join(f.config.paths.journal, "state.json"));
+  assert.equal(state.consumed[request.jobId], true);
+  assert.match(state.requestReceipts[request.jobId], /^[0-9a-f]{64}$/);
+  assert.deepEqual(await readdir(f.config.paths.requests), [request.jobId + ".json"]);
+  await rm(receiptPath, { recursive: true });
+  await f.restart();
+  assert.equal((await json(receiptPath)).receipts[request.jobId], state.requestReceipts[request.jobId]);
+  await f.controller.tick();
+  assert.deepEqual(await readdir(f.config.paths.requests), []);
+});
+
+test("the receipt projection keeps the latest 256 requests and preserves older consumed nonces", async t => {
+  const f = await fixture(t);
+  const requests = Array.from({ length: 256 }, () => f.request("check"));
+  await Promise.all(requests.map(request => f.controller.submit(request)));
+  const receiptPath = join(f.config.paths.status, "request-receipts.json");
+  for (let tick = 0; tick < 3 && (await readdir(f.config.paths.requests)).length; tick++) await f.controller.tick();
+  assert.equal((await readdir(f.config.paths.requests)).length, 0);
+  const original = Object.keys((await json(receiptPath)).receipts);
+  assert.equal(original.length, 256);
+  const newest = f.request("check");
+  await f.controller.submit(newest);
+  for (let tick = 0; tick < 3 && (await readdir(f.config.paths.requests)).length; tick++) await f.controller.tick();
+  assert.equal((await readdir(f.config.paths.requests)).length, 0);
+  assert.deepEqual(Object.keys((await json(receiptPath)).receipts), [...original.slice(1), newest.jobId]);
+  const state = await json(join(f.config.paths.journal, "state.json"));
+  assert.equal(state.consumed[original[0]], true);
 });
