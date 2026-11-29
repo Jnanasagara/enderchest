@@ -10,6 +10,7 @@ const RELEASE_IMAGE = /^ghcr\.io\/jnanasagara\/enderchest@sha256:[0-9a-f]{64}$/;
 const LINUX_PLATFORM = /^linux\/[a-z0-9]+(?:\/[a-z0-9]+)?$/;
 const MIGRATION_NAME = /^[0-9]{3,}_[a-z0-9_]+\.sql$/;
 const SHA256 = /^[0-9a-f]{64}$/;
+const PUBLIC_KEY_PEM = /^-----BEGIN PUBLIC KEY-----\r?\n([A-Za-z0-9+/=\r\n]+)\r?\n-----END PUBLIC KEY-----$/;
 const RELEASE_FIELDS = [
   "version", "publishedAt", "image", "platforms", "minUpdaterVersion",
   "upgradeFrom", "migrations", "objectFormat", "notes",
@@ -35,12 +36,18 @@ function matches(pattern, value) {
 }
 
 function isRecord(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === null || prototype === Object.prototype;
+}
+
+function isJsonProperty(property) {
+  return property?.enumerable === true && Object.hasOwn(property, "value");
 }
 
 function hasExactFields(value, fields) {
-  return isRecord(value) && Object.keys(value).length === fields.length
-    && fields.every((field) => Object.hasOwn(value, field));
+  return isRecord(value) && Reflect.ownKeys(value).length === fields.length
+    && fields.every((field) => isJsonProperty(Object.getOwnPropertyDescriptor(value, field)));
 }
 
 /** @param {string} a @param {string} b */
@@ -85,7 +92,7 @@ export function clockMilliseconds(now) {
   return milliseconds;
 }
 
-function validateRelease(release, checkedAt) {
+function validateRelease(release) {
   if (!hasExactFields(release, RELEASE_FIELDS)
     || !matches(STABLE_VERSION, release.version)
     || !matches(STABLE_VERSION, release.minUpdaterVersion)
@@ -94,26 +101,61 @@ function validateRelease(release, checkedAt) {
     || typeof release.notes !== "string") {
     throw new Error("Invalid release metadata");
   }
-  if (parseUtcTimestamp(release.publishedAt) > checkedAt + MAX_FUTURE_MS) {
-    throw new Error("Release publication is more than five minutes in the future");
-  }
   const { upgradeFrom, platforms, migrations } = release;
   if (!hasExactFields(upgradeFrom, ["min", "maxExclusive"])
     || compareVersions(upgradeFrom.min, upgradeFrom.maxExclusive) >= 0) {
     throw new Error("Invalid release upgrade range");
   }
   if (!Array.isArray(platforms) || platforms.length === 0
-    || platforms.some((platform) => !matches(LINUX_PLATFORM, platform))
     || new Set(platforms).size !== platforms.length) {
     throw new Error("Invalid release platforms");
   }
-  if (!Array.isArray(migrations) || migrations.some((migration) => (
-    !hasExactFields(migration, ["name", "sha256"])
-    || !matches(MIGRATION_NAME, migration.name)
-    || !matches(SHA256, migration.sha256)
-  )) || new Set(migrations.map(({ name }) => name)).size !== migrations.length) {
-    throw new Error("Invalid release migrations");
+  for (const platform of platforms) {
+    if (!matches(LINUX_PLATFORM, platform)) throw new Error("Invalid release platforms");
   }
+  if (!Array.isArray(migrations)) throw new Error("Invalid release migrations");
+  const migrationNames = new Set();
+  for (const migration of migrations) {
+    if (!hasExactFields(migration, ["name", "sha256"])
+      || !matches(MIGRATION_NAME, migration.name)
+      || !matches(SHA256, migration.sha256)
+      || migrationNames.has(migration.name)) {
+      throw new Error("Invalid release migrations");
+    }
+    migrationNames.add(migration.name);
+  }
+  return parseUtcTimestamp(release.publishedAt);
+}
+
+function validateObservedReleases(observedReleases) {
+  if (!isRecord(observedReleases)) throw new TypeError("Invalid observed release dictionary");
+  for (const version of Reflect.ownKeys(observedReleases)) {
+    const property = Object.getOwnPropertyDescriptor(observedReleases, version);
+    if (!matches(STABLE_VERSION, version) || !isJsonProperty(property) || property.value?.version !== version) {
+      throw new TypeError("Invalid observed release entry");
+    }
+    validateRelease(property.value);
+  }
+}
+
+function parseReleasePublicKey(pem) {
+  const match = typeof pem === "string" && PUBLIC_KEY_PEM.exec(pem.trim());
+  if (!match) throw new Error("Expected one Ed25519 SPKI public key PEM");
+
+  const base64 = match[1].replace(/[\r\n]/g, "");
+  const der = Buffer.from(base64, "base64");
+  if (der.toString("base64") !== base64) throw new Error("Invalid release signing key encoding");
+
+  let key;
+  try {
+    key = createPublicKey({ key: der, format: "der", type: "spki" });
+  } catch {
+    throw new Error("Invalid release signing key");
+  }
+  if (key.asymmetricKeyType !== "ed25519" || !key.export({ format: "der", type: "spki" }).equals(der)) {
+    throw new Error("Expected one Ed25519 SPKI public key PEM");
+  }
+  return key;
 }
 
 function verifySignature(bytes, envelope, trustedKeys) {
@@ -125,30 +167,24 @@ function verifySignature(bytes, envelope, trustedKeys) {
   if (!isRecord(trustedKeys) || !Object.hasOwn(trustedKeys, envelope.keyId)) {
     throw new Error("Unknown release signing key");
   }
-  const pem = trustedKeys[envelope.keyId];
   const signature = Buffer.from(envelope.signature, "base64");
   if (signature.length !== 64 || signature.toString("base64") !== envelope.signature) {
     throw new Error("Invalid Ed25519 release signature encoding");
   }
-  let key;
-  try {
-    if (typeof pem === "string") key = createPublicKey(pem);
-  } catch {
-    throw new Error("Invalid release signing key");
-  }
-  if (key?.asymmetricKeyType !== "ed25519" || !verify(null, bytes, key, signature)) {
+  const key = parseReleasePublicKey(trustedKeys[envelope.keyId]);
+  if (!verify(null, bytes, key, signature)) {
     throw new Error("Release catalog signature verification failed");
   }
 }
 
 /**
  * The controller can persist observedReleases as a JSON object keyed by version.
- * Each value is the complete validated release. Verification compares repeated
- * records by value and leaves persistence to the caller.
+ * Each value is the complete validated release. Verification validates the history,
+ * compares repeated records by value, and leaves persistence to the caller.
  *
  * @param {Uint8Array | ArrayBuffer} payloadBytes
  * @param {unknown} signatureEnvelope Parsed detached signature JSON.
- * @param {Record<string, string>} trustedKeys Ed25519 public key PEMs by key ID.
+ * @param {Record<string, string>} trustedKeys Ed25519 SPKI public key PEMs by key ID.
  * @param {{now: Clock, observedReleases?: Record<string, Release>}} options
  * @returns {{format: 1, channel: "stable", releases: Release[]}}
  */
@@ -157,6 +193,8 @@ export function verifyCatalog(payloadBytes, signatureEnvelope, trustedKeys, { no
     || payloadBytes.byteLength > MAX_CATALOG_BYTES) {
     throw new Error("Release catalog must be bytes no larger than one MiB");
   }
+  validateObservedReleases(observedReleases);
+  const checkedAt = clockMilliseconds(now);
   // Verify and parse the same snapshot, including for views backed by shared memory.
   const view = payloadBytes instanceof ArrayBuffer ? new Uint8Array(payloadBytes) : payloadBytes;
   const bytes = new Uint8Array(view);
@@ -173,11 +211,11 @@ export function verifyCatalog(payloadBytes, signatureEnvelope, trustedKeys, { no
     || !Array.isArray(catalog.releases) || catalog.releases.length > MAX_RELEASES) {
     throw new Error("Invalid stable release catalog schema or release count");
   }
-  if (!isRecord(observedReleases)) throw new TypeError("Invalid observed release records");
-  const checkedAt = clockMilliseconds(now);
   const versions = new Set();
   for (const release of catalog.releases) {
-    validateRelease(release, checkedAt);
+    if (validateRelease(release) > checkedAt + MAX_FUTURE_MS) {
+      throw new Error("Release publication is more than five minutes in the future");
+    }
     if (versions.has(release.version)) throw new Error("Duplicate release version");
     if (Object.hasOwn(observedReleases, release.version)
       && !isDeepStrictEqual(release, observedReleases[release.version])) {

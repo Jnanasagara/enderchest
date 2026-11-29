@@ -73,6 +73,19 @@ test("rejects an Ed25519 signature from a different generated key", () => {
   assert.throws(() => verifyCatalog(payload, envelope(payload), otherTrustedKeys, { now }));
 });
 
+test("rejects a PKCS#8 private signing key in the public trust configuration", () => {
+  const payload = Buffer.from(JSON.stringify(catalog()));
+  const privatePem = privateKey.export({ type: "pkcs8", format: "pem" });
+  assert.throws(() => verifyCatalog(payload, envelope(payload), { release: privatePem }, { now }));
+});
+
+test("rejects a PEM bundle that includes a private signing key", () => {
+  const payload = Buffer.from(JSON.stringify(catalog()));
+  const privatePem = privateKey.export({ type: "pkcs8", format: "pem" });
+  const bundle = { release: trustedKeys.release + privatePem };
+  assert.throws(() => verifyCatalog(payload, envelope(payload), bundle, { now }));
+});
+
 test("rejects signed malformed UTF-8", () => {
   const bytesBeforeNotes = Buffer.from(JSON.stringify(catalog()).replace(/Stability updates.*$/, ""));
   const payload = Buffer.concat([bytesBeforeNotes, Buffer.from([0xff]), Buffer.from('"}]}')]);
@@ -104,6 +117,40 @@ test("accepts previously observed data in a different JSON field order", () => {
   };
   const observedReleases = JSON.parse(JSON.stringify({ [previous.version]: previous }));
   assert.deepEqual(verify(catalog([reordered]), { observedReleases }), catalog([previous]));
+});
+
+test("accepts an observed version dictionary with a null prototype", () => {
+  const previous = release();
+  const observedReleases = Object.assign(Object.create(null), { [previous.version]: previous });
+  assert.deepEqual(verify(catalog([previous]), { observedReleases }), catalog([previous]));
+});
+
+test("rejects a Map of observed versions when a new publication date is signed", () => {
+  const previous = release({ publishedAt: "2026-11-15T11:00:00Z" });
+  const observedReleases = new Map([[previous.version, previous]]);
+  assert.throws(() => verify(catalog(), { observedReleases }));
+});
+
+test("rejects a JSON catalog wrapper as an observed version dictionary", () => {
+  const previous = release({ publishedAt: "2026-11-15T11:00:00Z" });
+  const observedReleases = JSON.parse(JSON.stringify({ releases: [previous] }));
+  assert.throws(() => verify(catalog(), { observedReleases }));
+});
+
+test("rejects observed version keys that do not match their release records", () => {
+  const previous = release({ publishedAt: "2026-11-15T11:00:00Z" });
+  assert.throws(() => verify(catalog(), { observedReleases: { "0.1.4": previous } }));
+});
+
+test("rejects an inherited observation dictionary", () => {
+  const previous = release({ publishedAt: "2026-11-15T11:00:00Z" });
+  const observedReleases = Object.create({ [previous.version]: previous });
+  assert.throws(() => verify(catalog(), { observedReleases }));
+});
+
+test("validates the complete observations for versions omitted from a new catalog", () => {
+  const previous = release({ version: "0.1.4", image: "invalid" });
+  assert.throws(() => verify(catalog(), { observedReleases: { [previous.version]: previous } }));
 });
 
 test("rejects changes to previously observed release data after reload", () => {
