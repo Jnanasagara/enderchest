@@ -5,6 +5,7 @@ import { lstat, mkdir, open, opendir, realpath, unlink } from "node:fs/promises"
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
+import { MANUAL_BACKUP_FILE } from "./engine-registration.mjs";
 import { STEPS, hasSignedMigrations, isVerifiedBackup, validActiveJob, validHistoryJob } from "./job-validation.mjs";
 import { DAY_MS, RETRY_MS, WARNING_MS, selectUpdate, updateDeadline } from "./policy.mjs";
 import { clockMilliseconds, compareVersions, parseUtcTimestamp, verifyCatalog } from "./releases.mjs";
@@ -43,7 +44,7 @@ async function prepareDirectories(paths) {
   }
 }
 
-async function lockJournal(path) {
+export async function lockJournal(path) {
   const handle = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
     // The inherited descriptor refers to the same open file description. The
@@ -294,6 +295,14 @@ function acceptStepResult(job, step, result, release) {
   return true;
 }
 
+// The local coordinator calls this only while it holds the journal lock.
+export async function idleJournalVersion(config) {
+  const journal = config.paths.journal;
+  const state = await loadJournal(join(journal, "state.json"), join(journal, "catalogs"), config);
+  if (!state || state.activeJob) throw new Error("Updater journal is missing or has an active job");
+  return state.currentVersion;
+}
+
 export async function createController(input, { engine, clock = Date.now, fetchCatalog }) {
   const config = validateConfig(structuredClone(input));
   if (!engine || [...Object.keys(STEPS), "reconcile"].some(step => typeof engine[step] !== "function")
@@ -302,6 +311,10 @@ export async function createController(input, { engine, clock = Date.now, fetchC
   await prepareDirectories(config.paths);
   const lock = await lockJournal(journal);
   try {
+    if (await lstat(join(journal, MANUAL_BACKUP_FILE)).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    })) throw new Error("An interrupted local backup requires local attention");
     const catalogs = join(journal, "catalogs");
     const statePath = join(journal, "state.json");
     try {
@@ -610,9 +623,10 @@ export async function createController(input, { engine, clock = Date.now, fetchC
   }
 }
 
-export async function runController(config, { signal, pollInterval = 1000, ...dependencies }) {
+export async function runController(config, { signal, pollInterval = 1000, onReady, ...dependencies }) {
   const controller = await createController(config, dependencies);
   try {
+    await onReady?.();
     while (!signal?.aborted) {
       await controller.tick();
       try { await delay(pollInterval, undefined, { signal }); } catch (error) {
