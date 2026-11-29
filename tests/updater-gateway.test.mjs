@@ -451,7 +451,8 @@ test("the generic notice and capability-protected job status work while the app 
   await new Promise(resolve => f.backend.close(resolve));
   assert.equal((await send(f.port, "/")).status, 502);
   await f.snapshot({
-    ...job, actorUserId: installationId, backup: "private", statusTokenHash: "secret", message: "private log",
+    ...job, deadline: "2026-12-04T00:00:00.000Z",
+    actorUserId: installationId, backup: "private", statusTokenHash: "secret", message: "private log",
   }, [{ ...job, id: otherId, phase: "failed" }]);
   await f.notice(true);
   assert.deepEqual((await send(f.port, noticePath)).json(), { maintenance: true, startsAt: null });
@@ -463,7 +464,7 @@ test("the generic notice and capability-protected job status work while the app 
   const allowed = await send(f.port, statusPath(id), { headers: authorization });
   assert.equal(allowed.status, 200);
   assert.equal(allowed.headers["cache-control"], "no-store");
-  assert.deepEqual(allowed.json(), job);
+  assert.deepEqual(allowed.json(), { ...job, deadline: "2026-12-04T00:00:00.000Z" });
 
   for (const [path, headers] of [
     [statusPath(id), {}],

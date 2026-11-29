@@ -28,8 +28,12 @@ test("loads validated controller config, rejecting unused private keys and overl
     source:{catalogUrl:"https://example.invalid/catalog",signatureUrl:"https://example.invalid/sig"},engine:{}};
   await atomicWriteJson(file,config);
   assert.deepEqual(await loadConfig(file), config);
+  const zoned = { ...config, timeZone: "America/New_York" };
+  await atomicWriteJson(file, zoned);
+  assert.deepEqual(await loadConfig(file), zoned);
   for (const invalid of [{trustedKeys:{release:pub,other:priv}}, {paths:{...paths,status:join(paths.journal,"status")}},
-    {paths:{...paths,status:"relative"}}, {source:{...config.source,catalogUrl:"file:///tmp/foo"}}]) {
+    {paths:{...paths,status:"relative"}}, {source:{...config.source,catalogUrl:"file:///tmp/foo"}},
+    {timeZone:"America/Invalid"}, {timeZone:"+05:30"}, {timeZone:null}]) {
     await atomicWriteJson(file,{...config,...invalid});
     await assert.rejects(loadConfig(file));
   }

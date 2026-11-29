@@ -70,11 +70,12 @@ export function useUpdates(refreshSignal: number) {
     setActionError("");
     setActionNote("");
     const previous = restoreStatusCapability();
+    const previousProgress = previous?.jobId === progressJobId ? progress : null;
     let requested: StatusCapability | null = null;
     try {
       const jobId = newUpdateId();
       if (action.command !== "check") {
-        requested = newStatusCapability(action.command === "install" ? jobId : action.targetJobId);
+        requested = newStatusCapability(action.command === "install" ? jobId : action.targetJobId, action.command);
         try { storeStatusCapability(requested); } catch {
           setActionError("Allow session storage in this browser to keep update progress available during maintenance.");
           return;
@@ -90,14 +91,14 @@ export function useUpdates(refreshSignal: number) {
       });
       if (action.command === "check") setActionNote("Update check requested.");
     } catch (error) {
-      if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
-        // A conflict may mean the same nonce was already accepted. Keep the
-        // bearer until the gateway confirms progress or denies the grant.
-        if (requested && error.status !== 409) {
+      if (error instanceof ApiError && (error.status < 500 || error.code === "request-rejected")) {
+        const keepTracking = error.status === 409
+          && (error.code === "request-processed" || error.code === "request-status-unknown");
+        if (requested && !keepTracking) {
           try { storeStatusCapability(previous); } catch { /* The API rejected the request. */ }
           setCapability(previous);
-          setProgressJobId(null);
-          setProgress(null);
+          setProgressJobId(previousProgress ? previous?.jobId ?? null : null);
+          setProgress(previousProgress);
         }
         setActionError(error.message);
       } else {
@@ -112,6 +113,7 @@ export function useUpdates(refreshSignal: number) {
   return {
     snapshot, readError, actionError, actionNote, busy, submit,
     trackedJobId: capability?.jobId ?? null,
+    trackedCommand: capability?.command,
     progress: capability?.jobId === progressJobId ? progress : null,
   };
 }

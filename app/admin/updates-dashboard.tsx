@@ -14,8 +14,8 @@ const reasons = {
   "upgrade-path": "This release requires a different upgrade path from the running version.",
 };
 
-function dateLabel(value: string) {
-  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
+function dateLabel(value: string, timeZone: string) {
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short", timeZone }).format(new Date(value));
 }
 
 function triggerLabel(trigger: UpdateJob["trigger"]) {
@@ -53,11 +53,11 @@ function ConfirmUpdate({ version, onClose, onInstall }: { version: string; onClo
   </dialog>;
 }
 
-function UpdateProgress({ job, progress }: { job: UpdateJob | null; progress: Progress | null }) {
+function UpdateProgress({ job, progress, timeZone }: { job: UpdateJob | null; progress: Progress | null; timeZone: string }) {
   return <div className="update-job-status" role="status">
     {job && <>
       <strong>{phaseLabels[job.phase]}</strong>
-      <p>v{job.targetVersion} · {triggerLabel(job.trigger)} · <time dateTime={job.updatedAt}>{dateLabel(job.updatedAt)}</time></p>
+      <p>v{job.targetVersion} · {triggerLabel(job.trigger)} · <time dateTime={job.updatedAt}>{dateLabel(job.updatedAt, timeZone)}</time></p>
       {job.message && <p>{job.message}</p>}
       {job.phase === "warning" && job.warningUntil && <p>Maintenance starts in <UpdateCountdown until={job.warningUntil} seconds /></p>}
     </>}
@@ -67,17 +67,20 @@ function UpdateProgress({ job, progress }: { job: UpdateJob | null; progress: Pr
 }
 
 export default function UpdatesDashboard({ refreshSignal }: { refreshSignal: number }) {
-  const { snapshot, readError, actionError, actionNote, busy, submit, trackedJobId, progress } = useUpdates(refreshSignal);
+  const { snapshot, readError, actionError, actionNote, busy, submit, trackedJobId, trackedCommand, progress } = useUpdates(refreshSignal);
   const [confirmation, setConfirmation] = useState<string | null>(null);
   const ready = !readError && snapshot?.availability === "ready";
   const latest = snapshot?.latestRelease;
   const available = snapshot?.availableRelease;
   const automatic = snapshot?.automaticRelease;
+  const timeZone = snapshot?.timeZone ?? "UTC";
   const active = snapshot?.activeJob ?? null;
+  const finished = active ? null : snapshot?.history.find(job => job.id === trackedJobId) ?? null;
   const trackedProgress = !active || trackedJobId === active.id ? progress : null;
-  const shownProgress = trackedProgress ?? (!active && trackedJobId ? { state: "waiting" } as const : null);
-  const shownJob = trackedProgress?.state === "job" ? trackedProgress.job : active;
-  const waitingForApproval = shownProgress?.state === "waiting";
+  const shownProgress = finished && trackedProgress?.state === "waiting" ? null
+    : trackedProgress ?? (!active && !finished && trackedJobId ? { state: "waiting" } as const : null);
+  const shownJob = trackedProgress?.state === "job" ? trackedProgress.job : active ?? finished;
+  const waitingForApproval = trackedCommand !== "watch" && shownProgress?.state === "waiting";
   const canInstall = ready && snapshot.catalogStatus === "checked" && !!available && !active && !waitingForApproval;
   const canWatch = ready && active && (active.id !== trackedJobId || progress?.state === "denied");
 
@@ -101,7 +104,7 @@ export default function UpdatesDashboard({ refreshSignal }: { refreshSignal: num
         <div><dt>Running version</dt><dd>v{snapshot.currentVersion}</dd></div>
         <div><dt>Latest signed release</dt><dd>{latest ? `v${latest.version}` : "Unknown"}</dd></div>
         <div><dt>Last verified check</dt><dd>{snapshot.checkedAt
-          ? <time dateTime={snapshot.checkedAt}>{dateLabel(snapshot.checkedAt)}</time> : "No verified check yet"}</dd></div>
+          ? <time dateTime={snapshot.checkedAt}>{dateLabel(snapshot.checkedAt, timeZone)}</time> : "No verified check yet"}</dd></div>
       </dl>}
       {snapshot?.message && <p className="update-detail">{snapshot.message}</p>}
       {snapshot?.lastCheckError && <p className="update-detail">{snapshot.lastCheckError}</p>}
@@ -121,7 +124,8 @@ export default function UpdatesDashboard({ refreshSignal }: { refreshSignal: num
     <section className="host-section" aria-labelledby="updates-schedule">
       <h2 id="updates-schedule">Automatic installation</h2>
       {automatic && <p className="update-deadline"><strong>v{automatic.version}</strong> · <UpdateCountdown until={automatic.deadline} />
-        <span>{dateLabel(automatic.deadline)}</span></p>}
+        <time className="update-deadline-absolute" dateTime={automatic.deadline}>{dateLabel(automatic.deadline, timeZone)}</time>
+        <span>{timeZone}</span></p>}
       <p className="update-detail">EnderChest automatically installs eligible releases after seven days from signed publication.
         It gives users a five-minute warning before automatic maintenance.</p>
       <p className="update-backup"><Archive size={16} aria-hidden="true" /><span>Backup destination</span>
@@ -134,18 +138,24 @@ export default function UpdatesDashboard({ refreshSignal }: { refreshSignal: num
         {canWatch && <button className="secondary-button" disabled={busy}
           onClick={() => void submit({ command: "watch", targetJobId: active.id })}>Track progress during maintenance</button>}
       </div>
-      <UpdateProgress job={shownJob} progress={shownProgress} />
+      <UpdateProgress job={shownJob} progress={shownProgress} timeZone={timeZone} />
     </section>
 
     <section className="host-section" aria-labelledby="updates-history">
       <h2 id="updates-history">Update history</h2>
-      {snapshot?.history.length ? <ul className="update-history">
+      {snapshot?.history.length ? <>
+        <p className="update-detail">Host time zone <strong>{timeZone}</strong></p>
+        <ul className="update-history">
         {snapshot.history.map(job => <li key={job.id}>
           <div><strong>v{job.targetVersion}</strong><p>{triggerLabel(job.trigger)}</p></div>
           <div><strong>{phaseLabels[job.phase]}</strong>{job.message && <p>{job.message}</p>}</div>
-          <time dateTime={job.updatedAt}>{dateLabel(job.updatedAt)}</time>
+          <dl className="update-job-times">
+            <div><dt>Started</dt><dd><time dateTime={job.createdAt}>{dateLabel(job.createdAt, timeZone)}</time></dd></div>
+            {job.deadline && <div><dt>Deadline</dt><dd><time dateTime={job.deadline}>{dateLabel(job.deadline, timeZone)}</time></dd></div>}
+          </dl>
         </li>)}
-      </ul> : <p className="update-detail">{snapshot?.availability === "ready" ? "No completed update attempts yet." : "Update history unavailable."}</p>}
+        </ul>
+      </> : <p className="update-detail">{snapshot?.availability === "ready" ? "No completed update attempts yet." : "Update history unavailable."}</p>}
     </section>
     {confirmation && <ConfirmUpdate version={confirmation} onClose={() => setConfirmation(null)}
       onInstall={() => void submit({ command: "install", targetVersion: confirmation })} />}

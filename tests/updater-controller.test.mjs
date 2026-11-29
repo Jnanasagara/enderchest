@@ -470,3 +470,25 @@ test("latest verified release reports manual upgrade while an older signed targe
   assert.equal((await f.controller.snapshot()).latestRelease.version, "0.1.7");
   assert.doesNotMatch(JSON.stringify(snapshot.latestRelease), /sha256|migrations|upgradeFrom/);
 });
+
+test("history projects the original signed deadline, job start, and configured host zone across restart", async t => {
+  const f = await fixture(t);
+  assert.equal((await f.controller.snapshot()).timeZone, "UTC");
+  f.config.timeZone = "America/New_York";
+  await f.restart();
+  f.now += day;
+  const known = f.request();
+  const unknown = { ...f.request(), targetVersion: "9.2.3" };
+  await f.controller.submit(known);
+  await f.controller.submit(unknown);
+  await f.until(snapshot => snapshot.history.some(job => job.id === known.jobId));
+  await f.restart();
+  const snapshot = await f.controller.snapshot();
+  assert.equal(snapshot.timeZone, "America/New_York");
+  const signed = snapshot.history.find(job => job.id === known.jobId);
+  assert.equal(signed.createdAt, "2026-11-23T09:00:00.000Z");
+  assert.equal(signed.deadline, "2026-11-29T09:00:00.000Z");
+  const rejected = snapshot.history.find(job => job.id === unknown.jobId);
+  assert.equal(rejected.phase, "failed");
+  assert.equal(Object.hasOwn(rejected, "deadline"), false);
+});

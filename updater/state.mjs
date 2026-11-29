@@ -10,6 +10,17 @@ const record = value => value !== null && typeof value === "object" && !Array.is
 const fields = (value, names) => record(value) && Object.keys(value).length === names.length
   && names.every(name => Object.hasOwn(value, name));
 
+export function isTimeZone(value) {
+  // Intl also accepts offset identifiers, which do not encode host DST rules.
+  if (typeof value !== "string" || !/^[A-Za-z][A-Za-z0-9._+/-]{0,99}$/.test(value)) return false;
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function validateConfig(config) {
   if (!record(config) || config.format !== 1 || !isUuid(config.installationId)
       || config.updaterVersion !== "1.0.0" || typeof config.platform !== "string"
@@ -17,6 +28,7 @@ export function validateConfig(config) {
       || !record(config.trustedKeys) || !Object.keys(config.trustedKeys).length
       || !fields(config.paths, ["requests", "journal", "status"])
       || !fields(config.source, ["catalogUrl", "signatureUrl"])
+      || (config.timeZone !== undefined && !isTimeZone(config.timeZone))
       || typeof config.backupDirectory !== "string" || !config.backupDirectory.length) {
     throw new Error("Invalid controller configuration");
   }

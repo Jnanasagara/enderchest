@@ -7,7 +7,8 @@ import { pathToFileURL } from "node:url";
 import { createUpstreamState, initializeGatewayState } from "./gateway-state.mjs";
 import { parseUtcTimestamp } from "./releases.mjs";
 import { isUuid, readJson } from "./state.mjs";
-import { createStatusReader, readStatusSnapshot, snapshotNeedsMaintenance } from "./status-capability.mjs";
+import { readStatusSnapshot, snapshotNeedsMaintenance } from "./public-status.mjs";
+import { createStatusReader } from "./status-capability.mjs";
 
 const PREFIX = "/__enderchest";
 const NOTICE_PATH = PREFIX + "/update-notice";

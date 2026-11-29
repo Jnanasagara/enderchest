@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { loadRoute } from "./helpers/route.mjs";
 import * as state from "../updater/state.mjs";
-import * as status from "../updater/status-capability.mjs";
+import * as status from "../updater/public-status.mjs";
 import * as releases from "../updater/releases.mjs";
 import * as policy from "../updater/policy.mjs";
 
@@ -89,7 +89,7 @@ async function fixture(t) {
         "@/package.json": { default: { version: appVersion } },
         "node:process": { env: installed ? { ENDER_UPDATE_INSTALLATION_ID: installationId } : {} },
         "@/updater/state.mjs": state,
-        "@/updater/status-capability.mjs": status,
+        "@/updater/public-status.mjs": status,
         "@/updater/releases.mjs": releases,
         "@/updater/policy.mjs": policy,
       });
@@ -209,7 +209,9 @@ test("an exact compatible version is queued once and a conflicting reuse cannot 
   const responses = await Promise.all([route.POST(request(action)), route.POST(request(action))]);
   assert.deepEqual(responses.map(response => response.status), [202, 202]);
   for (const response of responses) assert.deepEqual(await response.json(), { jobId: action.jobId });
-  assert.equal((await route.POST(request(action, { capability: Buffer.alloc(32, 7).toString("base64url") }))).status, 409);
+  const duplicate = await route.POST(request(action, { capability: Buffer.alloc(32, 7).toString("base64url") }));
+  assert.equal(duplicate.status, 409);
+  assert.equal((await duplicate.json()).code, "request-rejected");
   const queued = await f.read(action.jobId);
   assert.deepEqual(queued, { ...action, actorUserId: userId, requestedAt: queued.requestedAt, statusTokenHash: hash(token) });
   assert.ok(Number.isFinite(Date.parse(queued.requestedAt)));
@@ -218,8 +220,46 @@ test("an exact compatible version is queued once and a conflicting reuse cannot 
 
   await f.snapshot({ activeJob: job({ id: action.jobId }) });
   await unlink(join(f.queue, action.jobId + ".json"));
-  assert.equal((await route.POST(request(action))).status, 409);
+  const processed = await route.POST(request(action));
+  assert.equal(processed.status, 409);
+  assert.equal((await processed.json()).code, "request-processed");
   assert.deepEqual(await readdir(f.queue), []);
+});
+
+test("an active competing job, a changed target, and an absent watch target are definitive conflicts", async t => {
+  const f = await fixture(t);
+  const route = f.route();
+  const actions = [install(randomUUID(), "0.1.7"),
+    { command: "watch", jobId: randomUUID(), targetJobId: randomUUID() }];
+  for (const action of actions) {
+    const reply = await route.POST(request(action));
+    assert.equal(reply.status, 409);
+    assert.equal((await reply.json()).code, "request-rejected");
+  }
+  const activeJob = job();
+  await f.snapshot({ activeJob });
+  for (const action of [install(), install(activeJob.id, "0.1.7")]) {
+    const reply = await route.POST(request(action));
+    assert.equal(reply.status, 409);
+    assert.equal((await reply.json()).code, "request-rejected");
+  }
+  assert.deepEqual(await readdir(f.queue), []);
+});
+
+test("the admin snapshot preserves the configured host zone and signed history deadline", async t => {
+  const f = await fixture(t);
+  const route = f.route();
+  const prior = job({ phase: "completed", deadline: "2026-11-29T18:20:00.000Z" });
+  const unknown = job({ phase: "failed", targetVersion: "9.2.3" });
+  await f.snapshot({ history: [prior, unknown], timeZone: "America/New_York" });
+  let body = await (await route.GET(request())).json();
+  assert.equal(body.timeZone, "America/New_York");
+  assert.equal(body.history[0].deadline, prior.deadline);
+  assert.equal(body.history[0].createdAt, prior.createdAt);
+  assert.equal(Object.hasOwn(body.history[1], "deadline"), false);
+  await f.snapshot({ history: [prior] });
+  body = await (await route.GET(request())).json();
+  assert.equal(body.timeZone, "UTC");
 });
 
 test("active administrator can queue a separate watch grant for an existing automatic job", async t => {

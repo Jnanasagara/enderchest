@@ -7,8 +7,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import appPackage from "@/package.json";
 import { DAY_MS, RETRY_MS } from "@/updater/policy.mjs";
 import { compareVersions, parseUtcTimestamp } from "@/updater/releases.mjs";
-import { enqueueRequest, isUuid, readJson, readRequest } from "@/updater/state.mjs";
-import { readStatusSnapshot, redactJob } from "@/updater/status-capability.mjs";
+import { enqueueRequest, isTimeZone, isUuid, readJson, readRequest } from "@/updater/state.mjs";
+import { readStatusSnapshot, redactJob } from "@/updater/public-status.mjs";
 
 const UPDATE_ROOT = "/var/lib/enderchest";
 const STATUS_ROOT = join(UPDATE_ROOT, "status");
@@ -40,6 +40,7 @@ export type UpdateJob = {
     | "recovery-required";
   createdAt: string;
   updatedAt: string;
+  deadline?: string;
   warningUntil?: string;
   message?: string;
 };
@@ -49,6 +50,7 @@ export type UpdatesSnapshot = {
   catalogStatus: "checked" | "unchecked" | "failed" | "stale" | "unknown";
   message: string | null;
   currentVersion: string;
+  timeZone: string;
   checkedAt: string | null;
   lastCheckError: string | null;
   latestRelease: LatestRelease | null;
@@ -102,6 +104,7 @@ export async function readUpdates(): Promise<UpdatesSnapshot> {
     catalogStatus: "unchecked",
     message: installationId ? UNAVAILABLE_MESSAGE : BOOTSTRAP_MESSAGE,
     currentVersion: appPackage.version,
+    timeZone: "UTC",
     checkedAt: null, lastCheckError: null, latestRelease: null, availableRelease: null,
     automaticRelease: null, backupDirectory: null, activeJob: null, history: [],
   };
@@ -113,6 +116,8 @@ export async function readUpdates(): Promise<UpdatesSnapshot> {
       workerReady(installationId),
     ]);
     if (snapshot.currentVersion !== appPackage.version) return unavailable;
+    const timeZone = snapshot.timeZone === undefined ? "UTC" : snapshot.timeZone;
+    if (!isTimeZone(timeZone)) return unavailable;
 
     const now = Date.now();
     const checkedAt = snapshot.checkedAt === null ? null : timestamp(snapshot.checkedAt);
@@ -140,7 +145,7 @@ export async function readUpdates(): Promise<UpdatesSnapshot> {
       ...unavailable,
       ...(healthy && { availability: "ready", message: null }),
       catalogStatus: snapshot.latestRelease === undefined && catalogStatus === "checked" ? "unknown" : catalogStatus,
-      checkedAt, lastCheckError, latestRelease,
+      checkedAt, lastCheckError, latestRelease, timeZone,
       availableRelease: available && { version: version(available.version), notes: text(available.notes),
         publishedAt: timestamp(available.publishedAt), deadline: timestamp(available.deadline) },
       automaticRelease: automatic && { version: version(automatic.version), deadline: timestamp(automatic.deadline) },
@@ -174,7 +179,12 @@ function capabilityHash(authorization: string | null): string | null {
   return createHash("sha256").update(token).digest("hex");
 }
 
-type QueueResponse = { status: 202; jobId: string } | { status: 400 | 409 | 503; error: string };
+type QueueOutcome = "request-rejected" | "request-processed" | "request-status-unknown";
+type QueueResponse = { status: 202; jobId: string } | { status: 400 | 409 | 503; error: string; code?: QueueOutcome };
+
+function conflict(error: string, code: QueueOutcome = "request-rejected"): QueueResponse {
+  return { status: 409, error, code };
+}
 
 export async function requestUpdate(body: unknown, authorization: string | null, actorUserId: string): Promise<QueueResponse> {
   const action = parseAction(body);
@@ -183,19 +193,25 @@ export async function requestUpdate(body: unknown, authorization: string | null,
   if (action.command !== "check" && !statusTokenHash) return { status: 400, error: "Invalid status capability." };
 
   const snapshot = await readUpdates();
-  if (snapshot.availability !== "ready") return { status: 503, error: snapshot.message ?? UNAVAILABLE_MESSAGE };
+  if (snapshot.availability !== "ready") {
+    return { status: 503, error: snapshot.message ?? UNAVAILABLE_MESSAGE, code: "request-rejected" };
+  }
   const { activeJob, history } = snapshot;
-  if (activeJob?.id === action.jobId || history.some(job => job.id === action.jobId)) {
-    return { status: 409, error: "This update request ID has already been processed." };
+  const processed = activeJob?.id === action.jobId ? activeJob : history.find(job => job.id === action.jobId);
+  if (processed) {
+    if (action.command === "install" && processed.trigger === "administrator" && processed.targetVersion === action.targetVersion) {
+      return conflict("This update request ID has already been processed.", "request-processed");
+    }
+    return conflict("This update request ID is already in use.");
   }
   if (action.command === "install") {
-    if (activeJob) return { status: 409, error: "An update is already in progress." };
+    if (activeJob) return conflict("An update is already in progress.");
     if (snapshot.catalogStatus !== "checked" || snapshot.availableRelease?.version !== action.targetVersion) {
-      return { status: 409, error: "Check for updates and confirm the currently available version." };
+      return conflict("Check for updates and confirm the currently available version.");
     }
   }
   if (action.command === "watch" && activeJob?.id !== action.targetJobId && !history.some(job => job.id === action.targetJobId)) {
-    return { status: 409, error: "That update job is no longer available." };
+    return conflict("That update job is no longer available.");
   }
 
   const request = { ...action, actorUserId, requestedAt: new Date().toISOString(),
@@ -217,8 +233,9 @@ export async function requestUpdate(body: unknown, authorization: string | null,
         await delay(10);
       }
     }
-    if (!existing || Object.entries(request).some(([key, value]) => key !== "requestedAt" && existing[key] !== value)) {
-      return { status: 409, error: "This update request ID is already in use." };
+    if (!existing) return conflict("Could not confirm the existing update request.", "request-status-unknown");
+    if (Object.entries(request).some(([key, value]) => key !== "requestedAt" && existing[key] !== value)) {
+      return conflict("This update request ID is already in use.");
     }
   }
   return { status: 202, jobId: action.jobId };

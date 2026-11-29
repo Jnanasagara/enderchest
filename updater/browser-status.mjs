@@ -2,7 +2,7 @@ const STORAGE_KEY = "enderchest.update-progress.v1";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const CAPABILITY = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const VERSION = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
-const FIRST_GRANT_WINDOW = 30_000;
+const SLOW_PENDING_AFTER = 30_000;
 
 export const phaseLabels = {
   preflight: "Checking update prerequisites",
@@ -30,7 +30,7 @@ const MESSAGES = new Set([
   "The previous version was restored.",
 ]);
 
-/** @typedef {{jobId: string, token: string, requestedAt: number, observed: boolean}} StatusCapability */
+/** @typedef {{jobId: string, token: string, requestedAt: number, observed: boolean, command?: "install" | "watch"}} StatusCapability */
 /** @typedef {import("../app/lib/updates").UpdateJob} UpdateJob */
 /** @typedef {{state: "waiting" | "denied" | "unavailable"} | {state: "job", job: UpdateJob}} Progress */
 
@@ -49,11 +49,11 @@ export function newUpdateId() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
 }
 
-/** @param {string} jobId @returns {StatusCapability} */
-export function newStatusCapability(jobId) {
+/** @param {string} jobId @param {"install" | "watch"} command @returns {StatusCapability} */
+export function newStatusCapability(jobId, command) {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   const token = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  return { jobId, token, requestedAt: Date.now(), observed: false };
+  return { jobId, token, requestedAt: Date.now(), observed: false, command };
 }
 
 /** @returns {StatusCapability | null} */
@@ -63,7 +63,8 @@ export function restoreStatusCapability() {
     if (record && typeof record.jobId === "string" && UUID.test(record.jobId)
         && typeof record.token === "string" && CAPABILITY.test(record.token)
         && Number.isSafeInteger(record.requestedAt) && typeof record.observed === "boolean") {
-      return { jobId: record.jobId, token: record.token, requestedAt: record.requestedAt, observed: record.observed };
+      const { jobId, token, requestedAt, observed, command } = record;
+      return { jobId, token, requestedAt, observed, ...((command === "install" || command === "watch") && { command }) };
     }
   } catch { /* Storage can be disabled in the browser. */ }
   return null;
@@ -77,13 +78,14 @@ export function storeStatusCapability(capability) {
 
 /** @param {string} jobId @returns {UpdateJob} */
 function publicJob(value, jobId) {
-  const { id, targetVersion, trigger, phase, createdAt, updatedAt, warningUntil, message } = value;
+  const { id, targetVersion, trigger, phase, createdAt, updatedAt, deadline, warningUntil, message } = value;
   if (id !== jobId || typeof targetVersion !== "string" || !VERSION.test(targetVersion)
       || !["administrator", "deadline"].includes(trigger) || !Object.hasOwn(phaseLabels, phase)
       || ![createdAt, updatedAt].every(value => typeof value === "string" && Number.isFinite(Date.parse(value)))) {
     throw new Error("Invalid update progress");
   }
   return { id, targetVersion, trigger, phase, createdAt, updatedAt,
+    ...(typeof deadline === "string" && Number.isFinite(Date.parse(deadline)) && { deadline }),
     ...(typeof warningUntil === "string" && Number.isFinite(Date.parse(warningUntil)) && { warningUntil }),
     ...(MESSAGES.has(message) && { message }) };
 }
@@ -95,6 +97,7 @@ export function trackUpdateProgress(capability, onProgress) {
   let timer;
 
   async function poll() {
+    let interval = 2500;
     try {
       const response = await fetch("/__enderchest/update-status/" + capability.jobId, {
         headers: { authorization: "Bearer " + capability.token },
@@ -103,11 +106,14 @@ export function trackUpdateProgress(capability, onProgress) {
       });
       if (controller.signal.aborted) return;
       if (response.status === 401 || response.status === 404) {
-        if (observed || Date.now() - capability.requestedAt >= FIRST_GRANT_WINDOW) {
+        if (observed) {
           onProgress({ state: "denied" });
           return;
         }
         onProgress({ state: "waiting" });
+        // A long worker step can delay the initial grant publication. The
+        // grant lifetime begins at publication, so these reads prove no expiry.
+        if (Date.now() - capability.requestedAt >= SLOW_PENDING_AFTER) interval = 10_000;
       } else {
         if (!response.ok) throw new Error("Unavailable update progress");
         const job = publicJob(await response.json(), capability.jobId);
@@ -125,7 +131,7 @@ export function trackUpdateProgress(capability, onProgress) {
       if (controller.signal.aborted) return;
       onProgress({ state: "unavailable" });
     }
-    timer = setTimeout(poll, 2500);
+    timer = setTimeout(poll, interval);
   }
 
   void poll();

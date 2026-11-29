@@ -127,10 +127,12 @@ async function loadJournal(path, catalogs, config) {
   return state;
 }
 
-function publicJob(job) {
+function publicJob(job, observedReleases) {
   const { id, targetVersion, trigger, phase, createdAt, updatedAt, warningUntil, message } = job;
+  const release = observedReleases[targetVersion];
   return {
     id, targetVersion, trigger, phase, createdAt, updatedAt,
+    ...(release && { deadline: updateDeadline(release) }),
     ...(warningUntil && { warningUntil }),
     ...(message && { message }),
   };
@@ -159,6 +161,7 @@ function makeSnapshot(state, config, now) {
   }
   return {
     configured: true, installationId: config.installationId, currentVersion: state.currentVersion,
+    timeZone: config.timeZone ?? "UTC",
     checkedAt: state.checkedAt === null ? null : iso(state.checkedAt),
     lastCheckError: clockRegressed(state, now) ? CLOCK_FAILURE : state.lastCheckError,
     latestRelease: latest && {
@@ -174,8 +177,8 @@ function makeSnapshot(state, config, now) {
     },
     automaticRelease: automatic && { version: automatic.version, deadline: updateDeadline(automatic) },
     backupDirectory: config.backupDirectory.slice(0, 256),
-    activeJob: state.activeJob && publicJob(state.activeJob),
-    history: state.history.map(publicJob),
+    activeJob: state.activeJob && publicJob(state.activeJob, state.observedReleases),
+    history: state.history.map(job => publicJob(job, state.observedReleases)),
   };
 }
 

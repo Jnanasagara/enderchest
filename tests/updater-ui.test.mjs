@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
@@ -14,6 +14,7 @@ import { initializeGatewayState } from "../updater/gateway-state.mjs";
 import { atomicWriteJson } from "../updater/state.mjs";
 
 const iso = value => new Date(value).toISOString();
+const storageKey = "enderchest.update-progress.v1";
 const browserPath = [process.env.CHROME_PATH, chromium.executablePath(), "/opt/brave.com/brave/brave",
   "/usr/bin/chromium", "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"].find(path => path && existsSync(path));
 
@@ -33,7 +34,7 @@ async function fixture(t) {
         createRoot(document.getElementById("root")).render(<>
           <UpdateNotice />
           {location.pathname === "/admin" ? <AdminClient publicAppUrl={null} />
-            : <main><h1>Public share</h1><label>Draft <input /></label></main>}
+            : <main style={{minHeight:"1850px",paddingTop:"920px"}}><h1>Public share</h1><label>Draft <input /></label></main>}
         </>);
       `,
       resolveDir: process.cwd(), loader: "tsx", sourcefile: "updater-browser-fixture.tsx",
@@ -59,7 +60,7 @@ async function fixture(t) {
     backupDirectory: "/display-only/EnderChestBackups", activeJob: null, history: [],
   };
   const posts = [];
-  let postStatus = 202;
+  let conflict = null;
   const backend = createServer(async (req, res) => {
     if (req.url === "/api/admin/updates") {
       res.setHeader("content-type", "application/json");
@@ -68,9 +69,8 @@ async function fixture(t) {
         for await (const chunk of req) chunks.push(chunk);
         const body = JSON.parse(Buffer.concat(chunks));
         posts.push({ body, headers: req.headers });
-        res.statusCode = postStatus;
-        const result = postStatus === 202 ? { jobId: body.jobId } : { error: "This update request ID has already been processed." };
-        res.end(JSON.stringify(result));
+        res.statusCode = conflict ? 409 : 202;
+        res.end(JSON.stringify(conflict ?? { jobId: body.jobId }));
       } else {
         res.end(JSON.stringify(snapshot));
       }
@@ -118,7 +118,7 @@ async function fixture(t) {
   const base = await listen(gateway);
   browser = await chromium.launch({ executablePath: browserPath, headless: true });
   return {
-    browser, base, now, version, notice, posts, setSnapshot, setPostStatus: status => { postStatus = status; },
+    browser, base, now, version, notice, posts, setSnapshot, setConflict: value => { conflict = value; },
     setGrant: (jobId, token) => put("status-auth.json", token ? {
       [jobId]: [{ hash: createHash("sha256").update(token).digest("hex"), expiresAt: iso(now + 72 * 3_600_000) }],
     } : {}),
@@ -225,11 +225,16 @@ test("mobile automatic deadline and generic maintenance countdown preserve a pub
   await capture(admin, "mobile-updates");
   const publicPage = await context.newPage();
   await publicPage.clock.install({ time: new Date(f.now) });
-  await f.notice(false, iso(f.now + 300_000));
   await publicPage.goto(f.base + "/public");
   const draft = publicPage.getByRole("textbox", { name: "Draft" });
   await draft.fill("Preserve this upload form draft");
-  await visible(publicPage.getByRole("status").getByText("Maintenance starts in"));
+  await publicPage.evaluate(() => scrollTo(0, 900));
+  assert.ok(await publicPage.evaluate(() => scrollY) > 300);
+  await f.notice(false, iso(f.now + 300_000));
+  await publicPage.clock.fastForward(16_000);
+  const warning = publicPage.getByRole("status").getByText("Maintenance starts in");
+  await visible(warning);
+  assert.ok((await warning.boundingBox()).y >= 0);
   await capture(publicPage, "mobile-public-countdown");
   const before = await publicPage.locator("time").innerText();
   await publicPage.clock.runFor(2_000);
@@ -263,7 +268,7 @@ test("a processed approval conflict retains the same bearer and the dashboard di
   assert.deepEqual(f.posts[0].body, { command: "check", jobId: f.posts[0].body.jobId });
   assert.equal(f.posts[0].headers.authorization, undefined);
 
-  f.setPostStatus(409);
+  f.setConflict({ code: "request-processed", error: "This update request ID has already been processed." });
   await page.getByRole("button", { name: "Update now" }).click();
   await page.getByRole("button", { name: "Install v0.1.6" }).click();
   await visible(page.getByText("This update request ID has already been processed."));
@@ -273,4 +278,100 @@ test("a processed approval conflict retains the same bearer and the dashboard di
   await Promise.all([f.setSnapshot({ activeJob: { id: body.jobId, targetVersion: f.version, phase: "pull", trigger: "administrator",
     createdAt: iso(f.now), updatedAt: iso(f.now) } }), f.setGrant(body.jobId, token)]);
   await visible(page.getByText("Downloading verified release", { exact: true }));
+});
+
+test("a definitive conflict restores the previous grant and permits an exact new confirmation", {
+  skip: !browserPath && "A local Chromium browser is required", timeout: 30_000,
+}, async t => {
+  const f = await fixture(t);
+  const token = randomBytes(32).toString("base64url");
+  const prior = { id: randomUUID(), targetVersion: "0.1.5", trigger: "administrator", phase: "completed",
+    createdAt: iso(f.now - 86_400_000), updatedAt: iso(f.now) };
+  const held = { jobId: prior.id, token, requestedAt: f.now, observed: true };
+  await Promise.all([f.setSnapshot({ history: [prior] }), f.setGrant(prior.id, token)]);
+  const page = await f.browser.newPage();
+  await page.addInitScript(({ key, held }) => sessionStorage.setItem(key, JSON.stringify(held)), { key: storageKey, held });
+  await page.goto(f.base + "/admin");
+  await page.getByRole("button", { name: "Updates", exact: true }).click();
+  await visible(page.locator(".update-job-status").getByText("Completed", { exact: true }));
+  await page.getByRole("button", { name: "Update now" }).click();
+  const release = { version: "0.1.7", notes: "New signed target.", publishedAt: iso(f.now), deadline: iso(f.now + 7 * 86_400_000) };
+  await f.setSnapshot({ availableRelease: release, latestRelease: { ...release, compatibility: "compatible" } });
+  f.setConflict({ code: "request-rejected", error: "Check for updates and confirm the currently available version." });
+  await page.getByRole("button", { name: "Install v0.1.6", exact: true }).click();
+  await visible(page.getByRole("alert").getByText("Check for updates and confirm the currently available version."));
+  assert.deepEqual(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), storageKey), held);
+  await visible(page.locator(".update-job-status").getByText("Completed", { exact: true }));
+  await visible(page.getByText("Compatible release v0.1.7", { exact: true }));
+  assert.equal(await page.getByText(/waiting for the updater/i).count(), 0);
+  await page.getByRole("button", { name: "Update now" }).click();
+  await visible(page.getByRole("dialog", { name: "Install v0.1.7?" }));
+  assert.equal(f.posts.length, 1);
+});
+
+test("late automatic watch grants reach the open admin and gateway pages without another approval or reload", {
+  skip: !browserPath && "A local Chromium browser is required", timeout: 35_000,
+}, async t => {
+  const f = await fixture(t);
+  const job = { id: randomUUID(), targetVersion: f.version, trigger: "deadline", phase: "pull",
+    createdAt: iso(f.now), updatedAt: iso(f.now) };
+  await f.setSnapshot({ activeJob: job });
+  const context = await f.browser.newContext();
+  const admin = await context.newPage();
+  await admin.clock.install({ time: new Date(f.now) });
+  await admin.goto(f.base + "/admin");
+  await admin.getByRole("button", { name: "Updates", exact: true }).click();
+  await admin.getByRole("button", { name: "Track progress during maintenance", exact: true }).click();
+  await visible(admin.getByText(/waiting for the updater/i));
+  const held = await admin.evaluate(key => sessionStorage.getItem(key), storageKey);
+  const gatewayPage = await context.newPage();
+  await gatewayPage.addInitScript(({ key, held }) => sessionStorage.setItem(key, held), { key: storageKey, held });
+  await gatewayPage.clock.install({ time: new Date(f.now) });
+  await f.notice(true);
+  assert.equal((await gatewayPage.goto(f.base + "/admin")).status(), 503);
+  await visible(gatewayPage.getByText(/waiting for the updater/i));
+  const statusPath = "/__enderchest/update-status/" + job.id;
+  for (const page of [admin, gatewayPage]) {
+    await Promise.all([
+      page.waitForResponse(response => response.url().endsWith(statusPath) && response.status() === 401, { timeout: 8000 }),
+      page.clock.fastForward(35_000),
+    ]);
+    await visible(page.getByText(/waiting for the updater/i));
+  }
+  const token = JSON.parse(held).token;
+  assert.equal(f.posts.length, 1);
+  assert.deepEqual(f.posts[0].body, { command: "watch", jobId: f.posts[0].body.jobId, targetJobId: job.id });
+  await Promise.all([f.setGrant(job.id, token), f.setSnapshot({
+    activeJob: { ...job, phase: "backup", deadline: "2026-11-29T18:20:00.000Z" },
+  })]);
+  for (const page of [admin, gatewayPage]) {
+    await Promise.all([
+      page.waitForResponse(response => response.url().endsWith(statusPath) && response.status() === 200, { timeout: 8000 }),
+      page.clock.fastForward(11_000),
+    ]);
+    await visible(page.getByText(/creating and verifying backup/i));
+  }
+  assert.equal(f.posts.length, 1);
+});
+
+test("deadline and history start use the configured host zone even in a different browser zone", {
+  skip: !browserPath && "A local Chromium browser is required", timeout: 30_000,
+}, async t => {
+  const f = await fixture(t);
+  const deadline = "2026-11-29T18:20:00.000Z";
+  const started = "2026-11-29T19:22:00.000Z";
+  const prior = { id: randomUUID(), targetVersion: "0.1.5", trigger: "deadline", phase: "completed",
+    createdAt: started, updatedAt: "2026-11-29T21:23:00.000Z", deadline };
+  await f.setSnapshot({ timeZone: "America/New_York", automaticRelease: { version: f.version, deadline }, history: [prior] });
+  const page = await f.browser.newPage({ locale: "en-US", timezoneId: "Pacific/Auckland" });
+  await page.goto(f.base + "/admin");
+  await page.getByRole("button", { name: "Updates", exact: true }).click();
+  const schedule = page.getByRole("region", { name: "Automatic installation" });
+  await visible(schedule.getByText("America/New_York", { exact: true }));
+  assert.match(await schedule.locator(`.update-deadline-absolute[datetime="${deadline}"]`).innerText(), /1:20\s*PM/);
+  const history = page.getByRole("region", { name: "Update history" });
+  await visible(history.getByText("Started", { exact: true }));
+  await visible(history.getByText("Deadline", { exact: true }));
+  assert.match(await history.locator(`time[datetime="${started}"]`).innerText(), /2:22\s*PM/);
+  assert.match(await history.locator(`time[datetime="${deadline}"]`).innerText(), /1:20\s*PM/);
 });
