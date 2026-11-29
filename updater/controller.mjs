@@ -338,13 +338,16 @@ export async function createController(input, { engine, clock = Date.now, fetchC
       return now;
     }
 
-    async function writeJournal() {
+    async function saveJournalAndAuth() {
       pruneExpiredGrants(state);
       const data = JSON.stringify(state);
       if (Buffer.byteLength(data) >= MAX_STATE_BYTES) throw new Error("Updater journal limit exceeded");
-      if (published.get(statePath) === data) return;
-      await atomicWriteJson(statePath, state);
-      published.set(statePath, data);
+      if (published.get(statePath) !== data) {
+        await atomicWriteJson(statePath, state);
+        published.set(statePath, data);
+      }
+      // Persist and publish observed revocations before awaiting external work.
+      await publish("status-auth.json", makeStatusAuth(state));
     }
 
     async function publish(name, value) {
@@ -354,17 +357,16 @@ export async function createController(input, { engine, clock = Date.now, fetchC
     }
 
     async function save(now) {
-      await writeJournal();
+      await saveJournalAndAuth();
       // Publish the fail-closed notice before taking any maintenance step.
       await publish("public-notice.json", makeNotice(state.activeJob));
-      await publish("status-auth.json", makeStatusAuth(state));
       await publish("snapshot.json", makeSnapshot(state, config, now));
     }
 
     async function refresh(now) {
       state.lastCheckAttempt = now;
       state.lastCheckError = SOURCE_FAILURE;
-      await writeJournal();
+      await saveJournalAndAuth();
       let catalog;
       let payload;
       let signature;

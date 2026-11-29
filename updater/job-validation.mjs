@@ -72,7 +72,7 @@ export function validActiveJob(job, { observedReleases, currentVersion, maxClock
   const release = observedReleases[job.targetVersion];
   try {
     if (!selectUpdate([release], { currentVersion: job.previousVersion, updaterVersion: config.updaterVersion,
-      platform: config.platform, now: maxClock, automatic: false })) return false;
+      platform: config.platform, now: job.createdAt, automatic: job.trigger === "deadline" })) return false;
   } catch {
     return false;
   }

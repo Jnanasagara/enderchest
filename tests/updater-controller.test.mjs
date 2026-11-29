@@ -48,6 +48,7 @@ async function fixture(t) {
   }
   const dependencies = {engine,clock:() => fx.now,fetchCatalog:async () => {
     fx.fetches++;
+    await fx.beforeFetch?.();
     if (fx.offline) throw Error("PRIVATE_TOKEN");
     const payload = Buffer.from(JSON.stringify({format:1,channel:"stable",releases:fx.records}));
     return {payload,signature:{keyId:"release",signature:sign(null,payload,keys.privateKey).toString("base64")}};
@@ -245,6 +246,32 @@ test("a migration boundary without verified backup or maintenance fails closed",
   assert.deepEqual(f.calls, calls);
 });
 
+test("a restored deadline job still requires a target that was due when it was created", async t => {
+  const f = await fixture(t);
+  f.now += 7 * day;
+  const unaged = release("0.1.7", f.now);
+  f.records = [first, unaged];
+  const view = await f.until(snapshot => snapshot.activeJob?.phase === "warning");
+  assert.equal(view.activeJob.targetVersion, first.version);
+  const path = join(f.config.paths.journal, "state.json");
+  const warningState = await json(path);
+
+  // The next boundary was recorded after the replacement target matured,
+  // but its original creation time still identifies the deadline decision.
+  f.now += 7 * day;
+  await f.until(snapshot => snapshot.activeJob?.phase === "drain");
+  await f.controller.close();
+  const drainState = await json(path);
+  const calls = [...f.calls];
+  for (const state of [warningState, drainState]) {
+    f.now = state.maxClock;
+    state.activeJob.targetVersion = unaged.version;
+    await writeFile(path, JSON.stringify(state));
+    await assert.rejects(f.open(), /invalid active updater job/i);
+  }
+  assert.deepEqual(f.calls, calls);
+});
+
 test("a rolled-back automatic target leaves the next eligible signed release due", async t => {
   const f = await fixture(t);
   const newest = {...release("0.1.7", date), migrations: []};
@@ -288,6 +315,37 @@ test("expired capabilities stay pruned after a clock rollback and a restart", as
   const journal = await readFile(join(f.config.paths.journal, "state.json"), "utf8");
   for (const hash of [request.statusTokenHash, watch.statusTokenHash, blockedWatch.statusTokenHash]) {
     assert.ok(!journal.includes(hash));
+  }
+});
+
+test("observed capability expiry is published before a held catalog fetch", async t => {
+  const f = await fixture(t);
+  const approval = f.request();
+  await f.controller.submit(approval);
+  await f.until(view => view.currentVersion === first.version && !view.activeJob);
+  const authPath = join(f.config.paths.status, "status-auth.json");
+  const journalPath = join(f.config.paths.journal, "state.json");
+  assert.equal((await json(authPath))[approval.jobId][0].hash, approval.statusTokenHash);
+
+  let entered;
+  let resume;
+  const started = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { resume = resolve; });
+  f.beforeFetch = () => {
+    entered();
+    return held;
+  };
+  f.now += 3 * day + hour;
+  await f.controller.submit(f.request("check"));
+  const refresh = f.controller.tick();
+  try {
+    await Promise.race([started, refresh.then(() => { throw new Error("Expected a held catalog fetch"); })]);
+    assert.equal((await json(journalPath)).history[0].approvalGrant, null);
+    f.now -= 2 * hour;
+    assert.deepEqual(await json(authPath), {});
+  } finally {
+    resume();
+    await refresh;
   }
 });
 test("unsigned historic observation cannot authorize an omitted release",async t=>{
