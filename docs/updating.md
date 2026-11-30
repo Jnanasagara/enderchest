@@ -101,6 +101,11 @@ bash scripts/enable-updates.sh recovery <backup-UUID>
 powershell -File scripts/enable-updates.ps1 -Operation recovery -RecoveryJob <backup-UUID>
 ```
 
+Recovery accepts a validated frozen `recovery-required` hold or an idle journal.
+It refuses executing jobs and unfinished manual operations, authenticates the
+registered worker, stops it without escalating to SIGKILL, and rechecks under the
+same journal lock. It preserves the live hold, journal, notice and original
+containers, including when app names/images are missing or partially replaced.
 Recovery verifies the complete archive and previous immutable application image,
 creates a fresh uniquely named project with separate storage and an ephemeral
 local application port, and leaves it for inspection. Review that drill and make
@@ -160,7 +165,7 @@ git -C "$releaseWork/feed" push origin HEAD:refs/heads/updates-stable
 
 Use the genesis release asset URLs for the initial history variables and the
 printed SHA-256 for the initial history pin. Require anonymous direct 200
-responses from both raw feed URLs before dispatching the first 0.2.0 workflow.
+responses from both raw feed URLs before dispatching `operation=prepare` for the first 0.2.0 candidate.
 Set appropriate Git author identity and authentication through your normal owner
 tooling; do not embed credentials in the remote URL. A missing feed branch fails
 before any image publication. Promotion captures the feed parent and rejects a
@@ -177,12 +182,179 @@ Linux containers: three distinct immutable references in the single lowercase
 checks OCI versions, verifies the app's baked package version and complete SQL
 inventory, builds source archives into temporary output, signs exact catalog
 bytes and the six-artifact checksum inventory, then publishes immutable version
-assets. It anonymously retrieves and verifies signatures, checksums and bootstrap
-identity **before** atomically committing the catalog/signature pair to the feed
-branch. The configured feed uses direct HTTPS `https://raw.githubusercontent.com/jnanasagara/enderchest/updates-stable/catalog.json` and `https://raw.githubusercontent.com/jnanasagara/enderchest/updates-stable/catalog.sig.json` URLs;
+assets as a public **prerelease**. `operation=prepare` then anonymously verifies
+signatures, checksums, bootstrap identity and all three images and prints
+`manifestSha256` (the SHA-256 of signed `SHA256SUMS.txt`) plus `sourceSha`. It ends
+without changing the stable feed. Existing version tags/releases are refused;
+a failed or partial publication requires local review, never an overwrite.
+
+Run the actual published-image Linux and Windows Desktop acceptance **between**
+prepare and promote. Record the exact manifest hash, candidate source commit,
+three digest refs, platform results and disposable backup/recovery UUIDs in the
+owner's acceptance record. A later, separate main-branch dispatch with
+`operation=promote`, the same `version`, `candidate_source_sha`, and
+`tested_manifest_sha256` is an explicit attestation that those exact published
+bytes passed acceptance. The protected environment reviewer reviews that record
+and those inputs before approving this second dispatch. Configure required
+reviewers, prevent self-review and restrict main/publication permissions; YAML
+cannot establish those account settings.
+
+Promotion skips all installation, tests, image builds/pushes, signing, archive
+creation and uploads. It re-fetches the existing public prerelease assets,
+verifies signed manifest/hash, complete retained history, current reviewed feed,
+release tag/source commit and all three public image version/revision labels,
+app package and SQL inventory. It reuses the exact downloaded catalog/signature
+bytes in one two-file Git tree and a commit parented on the captured feed ref,
+then updates that ref with `force:false`. Changed history, missing or mismatched
+acceptance evidence, tampered assets, another version/source or an intervening
+publisher fail closed. The candidate release stays immutable; stable discovery
+comes from the feed. The configured feed uses direct HTTPS `https://raw.githubusercontent.com/jnanasagara/enderchest/updates-stable/catalog.json` and `https://raw.githubusercontent.com/jnanasagara/enderchest/updates-stable/catalog.sig.json` URLs;
 GitHub release downloads redirect and are unsuitable for the controller's
 no-redirect feed policy. A transient cache mismatch fails signature validation
 and is retried; it cannot authenticate a mixed pair.
+
+For the initial release, use this owner-only sequence. These publication and
+Docker commands are instructions for external acceptance, **not commands run by
+this task**. All installations, Git refs, volumes and data here must be disposable;
+never use a real installation's `.managed` directory or production data.
+
+1. Establish the signed empty production genesis and public stable branch above.
+   Dispatch `prepare` for 0.2.0. Save its printed manifest hash/source SHA; download
+   all assets into a new temporary directory and run the anonymous verifier:
+
+   ```bash
+   acceptanceWork=$(mktemp -d)
+   acceptanceId=$(node -e 'console.log(require("crypto").randomUUID())')
+   gh release download v0.2.0 --repo jnanasagara/enderchest --dir "$acceptanceWork/candidate"
+   node scripts/verify-update-release.mjs https://github.com/jnanasagara/enderchest/releases/download/v0.2.0/ TRUSTED_KEYS.json
+   sha256sum "$acceptanceWork/candidate/SHA256SUMS.txt"
+   ```
+
+2. Independently exercise the **unaltered candidate archive** and its exact three
+   digest refs through bootstrap on disposable Linux and Desktop installations.
+   Retain data/Unicode/restart/storage/drain acceptance evidence. This validates
+   first bootstrap; bootstrap selects 0.2.0, so replaying a 0.2.0 feed on that host
+   is not an upgrade test.
+
+3. For the first upgrade test only, prepare an independently reviewed **0.1.5
+   fixture app source** in a separate temporary checkout. Its package and lock
+   versions must really be 0.1.5; its working schema and ordered SQL inventory
+   must be an unchanged supported prefix of the candidate inventory. Build and
+   publish only that fixture app to a unique temporary tag in the existing fixed
+   GHCR repository, then record its immutable digest. Do not relabel a candidate
+   digest as another version, alter the candidate images, add fixture records to
+   production history or relax registry validation. For example, with reviewed
+   `FIXTURE_SOURCE_COMMIT` and a dedicated source checkout at `fixtureSource`:
+
+   ```bash
+   fixtureSource="$acceptanceWork/fixture-source"
+   mkdir "$fixtureSource"
+   git archive "$FIXTURE_SOURCE_COMMIT" | tar -x -C "$fixtureSource"
+   docker buildx build --platform linux/amd64 --provenance=false --file "$fixtureSource/Dockerfile" \
+     --build-arg RELEASE_VERSION=0.1.5 --label org.opencontainers.image.version=0.1.5 \
+     --tag "ghcr.io/jnanasagara/enderchest:acceptance-$acceptanceId-app" \
+     --metadata-file "$acceptanceWork/fixture-app.json" --push "$fixtureSource"
+   ```
+
+   Verify its public digest, actual `/app/package.json` version and
+   `/app/scripts/apply-migrations.mjs inventory`; compare that inventory to the
+   candidate's actual inventory. The reviewed fixture source must include the
+   inventory runner. This temporary app is acceptance infrastructure, never a
+   normal release asset. Reuse an actual previous managed release instead once
+   one exists.
+
+4. Create a new ephemeral **fixture-only** Ed25519 key in `acceptanceWork` (not
+   the production signing key), sign an empty fixture feed with it, and publish
+   its pair at a unique acceptance ref. Put the reviewed production **public**
+   keys plus that ephemeral public key in a locally reviewed fixture bootstrap
+   descriptor. Copy the candidate descriptor and worker pin into a separate
+   disposable source directory; change only descriptor `version` to 0.1.5,
+   `app` to the verified fixture digest, `migrations` to its actual inventory,
+   `trustedKeys` to those reviewed public keys and `source` to the empty fixture
+   feed. Keep `worker` and `gateway` at the **exact candidate digests**. Bootstrap
+   a separate disposable installation using this reviewed fixture descriptor;
+   populate only synthetic test database rows and objects. One concrete setup is:
+
+   ```bash
+   mkdir "$acceptanceWork/feed" "$acceptanceWork/fixture-assets"
+   node --input-type=module - "$acceptanceWork" <<'JS'
+   import { generateKeyPairSync } from 'node:crypto';
+   import { readFile, writeFile } from 'node:fs/promises';
+   import { signUpdateArtifact } from './scripts/sign-update-catalog.mjs';
+   const dir=process.argv[2], pair=generateKeyPairSync('ed25519');
+   const trustedKeys={...JSON.parse(await readFile('TRUSTED_KEYS.json')),acceptance:pair.publicKey.export({type:'spki',format:'pem'})};
+   const payload=Buffer.from('{"format":1,"channel":"stable","releases":[]}\n');
+   const signature=signUpdateArtifact(payload,{keyId:'acceptance',privateKey:pair.privateKey.export({type:'pkcs8',format:'pem'}),trustedKeys});
+   await writeFile(dir+'/feed/catalog.json',payload);
+   await writeFile(dir+'/feed/catalog.sig.json',JSON.stringify(signature));
+   await writeFile(dir+'/fixture-keys.json',JSON.stringify(trustedKeys));
+   JS
+   git init "$acceptanceWork/feed"
+   git -C "$acceptanceWork/feed" switch --orphan "acceptance-$acceptanceId"
+   git -C "$acceptanceWork/feed" add catalog.json catalog.sig.json
+   git -C "$acceptanceWork/feed" commit -m "Disposable empty acceptance feed $acceptanceId"
+   fixtureFeedCommit=$(git -C "$acceptanceWork/feed" rev-parse HEAD)
+   git -C "$acceptanceWork/feed" remote add origin https://github.com/jnanasagara/enderchest.git
+   git -C "$acceptanceWork/feed" push origin "HEAD:refs/heads/acceptance-$acceptanceId"
+   node --input-type=module - "$acceptanceWork" "$fixtureFeedCommit" <<'JS'
+   import { readFile, writeFile } from 'node:fs/promises';
+   import { execFileSync } from 'node:child_process';
+   const [dir,commit]=process.argv.slice(2);
+   const release=JSON.parse(await readFile(dir+'/candidate/bootstrap-release.json'));
+   const digest=JSON.parse(await readFile(dir+'/fixture-app.json'))['containerimage.digest'];
+   if(!/^sha256:[a-f0-9]{64}$/.test(digest)) throw Error('Fixture digest missing');
+   const app='ghcr.io/jnanasagara/enderchest@'+digest;
+   const run=(...args)=>execFileSync('docker',args,{encoding:'utf8'}).trim();
+   run('pull','--platform','linux/amd64',app);
+   if(run('run','--rm','--network','none','--entrypoint','node',app,'-p','require("/app/package.json").version')!=='0.1.5') throw Error('Fixture package mismatch');
+   const migrations=JSON.parse(run('run','--rm','--network','none','--entrypoint','node',app,'/app/scripts/apply-migrations.mjs','inventory'));
+   if(JSON.stringify(migrations)!==JSON.stringify(release.migrations.slice(0,migrations.length))) throw Error('Fixture SQL prefix differs');
+   const base='https://raw.githubusercontent.com/jnanasagara/enderchest/'+commit+'/';
+   const fixture={...release,version:'0.1.5',app,migrations,trustedKeys:JSON.parse(await readFile(dir+'/fixture-keys.json')),source:{catalogUrl:base+'catalog.json',signatureUrl:base+'catalog.sig.json'}};
+   await writeFile(dir+'/fixture-assets/bootstrap-release.json',JSON.stringify(fixture));
+   await writeFile(dir+'/fixture-assets/bootstrap-worker-image',release.worker+'\n');
+   JS
+   ```
+
+   Overlay only these two reviewed fixture assets into a **second extracted copy
+   of the candidate bundle**, used for the disposable fixture installation, in
+   its `docker/` directory before its normal `enable-updates` invocation.
+   The earlier unaltered-candidate bootstrap acceptance remains separate.
+
+5. Stage the exact candidate catalog/signature as a two-file acceptance commit.
+   The following branch is isolated from `updates-stable`; use its immutable
+   commit URLs, which return direct HTTPS 200 responses without release redirects:
+
+   ```bash
+   cp "$acceptanceWork/candidate/catalog.json" "$acceptanceWork/candidate/catalog.sig.json" "$acceptanceWork/feed/"
+   git -C "$acceptanceWork/feed" add catalog.json catalog.sig.json
+   git -C "$acceptanceWork/feed" commit -m "Disposable exact candidate acceptance $acceptanceId"
+   acceptanceCommit=$(git -C "$acceptanceWork/feed" rev-parse HEAD)
+   git -C "$acceptanceWork/feed" push origin "HEAD:refs/heads/acceptance-$acceptanceId"
+   printf 'https://raw.githubusercontent.com/jnanasagara/enderchest/%s/catalog.json\n' "$acceptanceCommit"
+   printf 'https://raw.githubusercontent.com/jnanasagara/enderchest/%s/catalog.sig.json\n' "$acceptanceCommit"
+   ```
+
+   On **only the disposable fixture installation**, gracefully stop its exact
+   registered worker (`docker stop -t -1 <fixture-worker-ID>`), confirm there is
+   no active job/manual intent, and locally change only `source.catalogUrl` and
+   `source.signatureUrl` in its private `.managed/config/config.json` to those
+   immutable raw URLs. Preserve installation ID, engine registration, trust,
+   selection and journal; restart that exact worker. This is an explicit local
+   acceptance-fixture configuration, never a production source override.
+   Approve 0.2.0 in the dashboard, verify the signed target digest and actual SQL
+   outcome, then run both recovery commands with the verified backup UUID.
+   Verify real PostgreSQL/object/config restoration and retained live evidence;
+   repeat the required Desktop cases. A fixture-only failure run must also
+   confirm recovery-required maintenance survives restart and isolated recovery.
+
+6. Attach the recorded candidate manifest hash/source SHA and actual platform
+   results to the approval record. Dispatch `promote` with that same version,
+   `candidate_source_sha` and `tested_manifest_sha256`; approve the protected
+   promotion only after reviewing those exact results. Missing platform evidence
+   is not a passed gate. Never advance stable just to make acceptance possible.
+   After successful promotion, update the reviewed history variables to this
+   immutable candidate's catalog/signature URLs and catalog hash for next time.
 
 Relevant local tools (all required inputs fail closed):
 
@@ -191,6 +363,8 @@ node scripts/build-update-catalog.mjs INPUT HISTORY HISTORY_SIGNATURE TRUSTED_KE
 node scripts/sign-update-catalog.mjs PAYLOAD SIGNATURE TRUSTED_KEYS KEY_ID [catalog|assets]
 node scripts/build-release.mjs --output TEMP_DIRECTORY [--bootstrap-assets REVIEWED_ASSET_DIRECTORY]
 node scripts/verify-update-release.mjs HTTPS_VERSION_ASSET_BASE_URL TRUSTED_KEYS
+# CI's explicit prepare/promote step consumes reviewed environment inputs:
+node scripts/promote-update-release.mjs
 ```
 
 The signer reads only `ENDER_RELEASE_PRIVATE_KEY` for private material. A source
@@ -205,7 +379,7 @@ before using it. Retain old public keys so archived catalogs and recovery eviden
 remain verifiable. Never trust a key because it arrived in a catalog/download;
 there is no automatic key enrollment or trust bypass for development fixtures.
 
-Before a public release, complete the published-GHCR bootstrap/update/recovery
+Before stable promotion, complete the published-GHCR bootstrap/update/recovery
 acceptance against disposable real PostgreSQL/Garage data and real Windows Docker
 Desktop acceptance (`scripts/test-windows-managed-updates.ps1`). Local HTTP Engine
 and gateway fixtures establish protocol behavior; they do not prove that external

@@ -53,7 +53,7 @@ export async function verifyReleaseArtifacts({ baseUrl, trustedKeys, now = Date.
     || !isDeepStrictEqual(release?.migrations, bootstrap.migrations)
     || !isDeepStrictEqual(bootstrap.trustedKeys, trustedKeys)
     || metadata["bootstrap-worker-image"].toString() !== bootstrap.worker + "\n") throw new Error("Release bootstrap, images or asset inventory mismatch");
-  return { catalog, bootstrap };
+  return { catalog, bootstrap, metadata, manifestSha256: createHash("sha256").update(sums).digest("hex") };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

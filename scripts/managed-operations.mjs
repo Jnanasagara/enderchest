@@ -36,30 +36,32 @@ import { hostname } from "node:os";
 import { DockerClient } from "../updater/docker.mjs";
 import { assertRegistered, containerFingerprint, ROLES, MANUAL_BACKUP_FILE } from "../updater/engine-registration.mjs";
 import { readJson } from "../updater/state.mjs";
-import { idleJournalVersion, lockJournal } from "../updater/controller.mjs";
+import { assertRecoveryJournal, idleJournalVersion, lockJournal } from "../updater/controller.mjs";
 import { lstat } from "node:fs/promises";
 import { paths } from "./bootstrap-policy.mjs";
 import { runIsolated, stopGracefully } from "./bootstrap-container.mjs";
 import { apiMount, bind } from "./bootstrap-compose.mjs";
 
-async function assertIdle(config) {
+async function assertIdle(config, recovery = false) {
   if (await lstat(join(config.paths.journal,MANUAL_BACKUP_FILE)).then(()=>true,e=>{if(e.code==="ENOENT")return false;throw e;})) {
     throw new Error("A manual backup or recovery is unfinished");
   }
-  await idleJournalVersion(config);
+  if (recovery) await assertRecoveryJournal(config);
+  else await idleJournalVersion(config);
 }
 
 export async function runManagedOperation(command,plan,config,docker=new DockerClient()) {
   if (plan?.stage!=="active") throw new Error("Managed adoption is incomplete; rerun enable-updates with the original reviewed release");
   if (!["check","health","start","publish","backup","recovery-image","recovery"].includes(command)) throw new Error("Unknown managed operation");
   if ((await docker.info()).ID!==config.engine.dockerId) throw new Error("Selected Docker Engine changed");
+  const recovery = ["recovery-image","recovery"].includes(command);
   // This read-only check avoids interrupting a known active job. The same
   // journal is checked again under flock after stopping to close the race.
-  if (!["check","health"].includes(command)) await assertIdle(config);
-  const selected=await readJson(join(config.engine.selectionRoot,"selection.json"),4096);
-  if (selected.installationId!==config.installationId) throw new Error("Selection identity differs from registration");
+  if (!["check","health"].includes(command)) await assertIdle(config, recovery);
+  const selected=recovery ? null : await readJson(join(config.engine.selectionRoot,"selection.json"),4096);
+  if (selected && selected.installationId!==config.installationId) throw new Error("Selection identity differs from registration");
   const services={};
-  for (const role of ROLES) {
+  for (const role of recovery ? ["worker"] : ROLES) {
     const c=await docker.container(config.engine.services[role].name);
     assertRegistered(c,role,config.engine,config.installationId);
     if (["app","cleanup"].includes(role) && c.Config.Image!==selected.image) throw new Error("Selected application image differs from installed services");
@@ -77,12 +79,15 @@ export async function runManagedOperation(command,plan,config,docker=new DockerC
     return;
   }
   const worker=services.worker;
+  if (recovery && (plan.installationId !== config.installationId || worker.Config.Image !== plan.release?.worker)) {
+    throw new Error("Recovery toolkit or installation differs from registration");
+  }
   try {
     await stopGracefully(docker,worker.Id);
     const lock=await lockJournal(config.paths.journal);
     try {
-      await assertIdle(config);
-      if (["recovery-image","recovery"].includes(command)) {
+      await assertIdle(config, recovery);
+      if (recovery) {
         // Verify the entire private backup before returning its previous image.
         // Restoration itself is always an explicit isolated recovery action.
         const jobId=process.env.ENDER_RECOVERY_JOB;

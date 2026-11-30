@@ -571,7 +571,7 @@ test("managed operations leave a known active update running without STOP or coo
   const calls=[];
   const docker={info:async()=>({ID:"fixture-engine"}),
     json:async()=>calls.push("STOP"),stop:async()=>calls.push("STOP"),create:async()=>calls.push("create"),start:async()=>calls.push("start")};
-  for(const operation of ["start","publish","backup","recovery"]) {
+  for(const operation of ["start","publish","backup","recovery-image","recovery"]) {
     await assert.rejects(runManagedOperation(operation,{stage:"active"},f.config,docker),/active job/);
   }
   assert.deepEqual(calls,[]);
@@ -580,7 +580,7 @@ test("managed operations leave a known active update running without STOP or coo
   await f.controller.close();
   await writeFile(join(f.config.paths.journal,"state.json"),JSON.stringify({...busy,activeJob:null}));
   await writeFile(join(f.config.paths.journal,"manual-backup.json"),"{}");
-  for(const operation of ["start","backup"]) {
+  for(const operation of ["start","backup","recovery-image","recovery"]) {
     await assert.rejects(runManagedOperation(operation,{stage:"active"},f.config,docker),/unfinished/);
   }
   assert.deepEqual(calls,[]);
@@ -611,6 +611,12 @@ test("a job that appears during graceful worker stop is refused under flock and 
       await writeFile(statePath,JSON.stringify(busy));
     },
     start:async id=>calls.push("start:"+id),create:async()=>calls.push("create")};
-  await assert.rejects(runManagedOperation("start",{stage:"active"},config,docker),/active job/);
-  assert.deepEqual(calls,[`POST /containers/${worker.Id}/stop?t=-1`,"start:"+worker.Id]);
+  for (const operation of ["start","recovery-image","recovery"]) {
+    await writeFile(statePath,JSON.stringify({...busy,activeJob:null}));
+    worker.State={Running:true,Status:"running",ExitCode:0};
+    calls.length=0;
+    await assert.rejects(runManagedOperation(operation,{stage:"active",installationId:config.installationId,
+      release:{worker:worker.Config.Image}},config,docker),/active job/);
+    assert.deepEqual(calls,[`POST /containers/${worker.Id}/stop?t=-1`,"start:"+worker.Id]);
+  }
 });

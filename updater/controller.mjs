@@ -317,6 +317,18 @@ function acceptStepResult(job, step, result, release) {
   return true;
 }
 
+// Explicit isolated recovery may inspect a proven frozen hold without clearing it.
+// Reuse full journal/provenance validation; an inFlight value in a frozen hold
+// records an uncertain past mutation, not permission to execute that step again.
+export async function assertRecoveryJournal(config) {
+  const journal = config.paths.journal;
+  const state = await loadJournal(join(journal, "state.json"), join(journal, "catalogs"), config);
+  if (!state || state.activeJob && (state.activeJob.phase !== "recovery-required"
+    || !state.activeJob.maintenance || state.activeJob.reconciling)) {
+    throw new Error("Updater journal is missing or has an active job");
+  }
+}
+
 // The local coordinator calls this only while it holds the journal lock.
 export async function idleJournalVersion(config) {
   const journal = config.paths.journal;

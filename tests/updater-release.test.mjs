@@ -130,3 +130,104 @@ test("published artifacts must be anonymously retrievable with matching signed c
   await assert.rejects(verifyReleaseArtifacts(options), /retriev/i);
   t.diagnostic("Only disposable in-memory HTTP responses; no publication performed");
 });
+
+async function candidateFixture() {
+  const result = await build();
+  const version = result.bootstrap.version, sourceSha = "a".repeat(40), parent = "b".repeat(40);
+  const files = {"catalog.json":result.payload,"catalog.sig.json":Buffer.from(JSON.stringify(envelope(result.payload))),
+    "bootstrap-release.json":Buffer.from(JSON.stringify(result.bootstrap)),"bootstrap-worker-image":Buffer.from(result.workerPin),
+    [`EnderChest-${version}.zip`]:Buffer.from("candidate zip"),[`EnderChest-${version}.tar.gz`]:Buffer.from("candidate tar")};
+  const sums=Buffer.from(Object.entries(files).map(([name,data])=>createHash("sha256").update(data).digest("hex")+"  "+name).join("\n")+"\n");
+  files["SHA256SUMS.txt"]=sums;
+  files["SHA256SUMS.sig.json"]=Buffer.from(JSON.stringify(envelope(sums)));
+  const calls=[], images=[];
+  let feedParent=parent;
+  const api=async (path,input,method="GET")=>{
+    calls.push({path,input,method});
+    if(path===`releases/tags/v${version}`) return {draft:false,prerelease:true,tag_name:`v${version}`,target_commitish:sourceSha};
+    if(path===`git/ref/tags/v${version}`) return {object:{type:"commit",sha:sourceSha}};
+    if(path==="git/ref/heads/updates-stable") return {object:{sha:feedParent}};
+    if(path.startsWith("contents/")) return {encoding:"base64",content:(path.includes("catalog.sig.json")?Buffer.from(JSON.stringify(envelope(priorPayload))):priorPayload).toString("base64")};
+    if(path===`git/commits/${parent}`) return {tree:{sha:"c".repeat(40)}};
+    if(path==="git/refs/heads/updates-stable") {
+      assert.equal(input.force,false); if(feedParent!==parent) throw Error("Non-fast-forward race"); return {};
+    }
+    if(method==="POST") return {sha:"d".repeat(40)};
+    throw Error("Unexpected API "+path);
+  };
+  const options={version,sourceSha,operation:"prepare",trustedKeys,now,historyPayload:priorPayload,
+    historySignature:envelope(priorPayload),historySha256:createHash("sha256").update(priorPayload).digest("hex"),
+    testedManifestSha:createHash("sha256").update(sums).digest("hex"),api,
+    fetcher:async url=>new Response(files[url.split("/").at(-1)]??"missing",{status:files[url.split("/").at(-1)]?200:404}),
+    verifyImages:async (bootstrap,sha)=>{assert.deepEqual(bootstrap,result.bootstrap);assert.equal(sha,sourceSha);images.push(bootstrap);}};
+  return {options,calls,files,result,images,race:()=>{feedParent="e".repeat(40);}};
+}
+test("prepare validates a public prerelease candidate without feed mutation; promote reuses exact signed bytes", async () => {
+  const {processPublishedCandidate}=await import("../scripts/promote-update-release.mjs");
+  const f=await candidateFixture();
+  const prepared=await processPublishedCandidate({...f.options,testedManifestSha:undefined});
+  assert.equal(prepared.manifestSha256,f.options.testedManifestSha);
+  assert.equal(f.calls.filter(c=>c.method!=="GET").length,0);
+  await processPublishedCandidate({...f.options,operation:"promote"});
+  const blobs=f.calls.filter(c=>c.path==="git/blobs").map(c=>Buffer.from(c.input.content,"base64"));
+  assert.deepEqual(blobs,[f.files["catalog.json"],f.files["catalog.sig.json"]]);
+  const commit=f.calls.find(c=>c.path==="git/commits"&&c.method==="POST");
+  assert.deepEqual(commit.input.parents,["b".repeat(40)]);
+  assert.equal(f.calls.filter(c=>c.method==="PATCH").length,1);
+  assert.equal(f.images.length,2);
+});
+test("candidate promotion refuses absent or mismatched evidence, tamper, different version/ref, stale history and feed races", async () => {
+  const {processPublishedCandidate}=await import("../scripts/promote-update-release.mjs");
+  for(const patch of [{testedManifestSha:undefined},{testedManifestSha:"0".repeat(64)}, {version:"0.2.1"}, {sourceSha:"f".repeat(40)}, {historySha256:"0".repeat(64)}]) {
+    const f=await candidateFixture();
+    await assert.rejects(processPublishedCandidate({...f.options,operation:"promote",...patch}));
+    assert.equal(f.calls.filter(c=>c.method!=="GET").length,0);
+  }
+  const tampered=await candidateFixture();tampered.files["EnderChest-0.2.0.zip"]=Buffer.from("tampered");
+  await assert.rejects(processPublishedCandidate({...tampered.options,operation:"promote"}),/checksum/i);
+  const stale=await candidateFixture(), candidateApi=stale.options.api;
+  const stalePayload=Buffer.concat([priorPayload,Buffer.from("\n")]);
+  stale.options.api=async(path,...args)=>path.startsWith("contents/")?{encoding:"base64",content:(path.includes("catalog.sig.json")?Buffer.from(JSON.stringify(envelope(stalePayload))):stalePayload).toString("base64")}:candidateApi(path,...args);
+  await assert.rejects(processPublishedCandidate({...stale.options,operation:"promote"}),/feed|history/i);
+  const raced=await candidateFixture();
+  await assert.rejects(processPublishedCandidate({...raced.options,operation:"promote",verifyImages:async()=>raced.race()}),/race/i);
+});
+test("workflow separates immutable candidate publication from promotion without build, signing or upload in promotion", async () => {
+  const workflow=await readFile(".github/workflows/release.yml","utf8");
+  assert.match(workflow,/options: \[prepare, promote\]/);
+  assert.match(workflow,/--prerelease/);
+  assert.match(workflow,/org.opencontainers.image.revision=\$GITHUB_SHA/);
+  assert.match(workflow,/TESTED_MANIFEST_SHA256:/);
+  assert.match(workflow,/CANDIDATE_SOURCE_SHA:/);
+  const steps=workflow.split(/\n      - /);
+  for(const step of steps.filter(s=>/docker\/(?:setup-buildx|login)|--push|npm ci|sign-update-catalog|build-update-catalog|build-release|gh release create/.test(s))) {
+    assert.match(step,/if: inputs.operation == 'prepare'/);
+  }
+  assert.match(workflow,/node scripts\/promote-update-release.mjs/);
+});
+test("public image revalidation checks exact digest version, source revision and SQL without rebuilding", async () => {
+  const {verifyPublicImages}=await import("../scripts/promote-update-release.mjs");
+  const {bootstrap}=await build(), sha="a".repeat(40), calls=[];
+  let patch={};
+  const run=args=>{
+    calls.push(args);
+    if(args[0]==="pull") return "pulled";
+    if(args[0]==="image") return JSON.stringify([{Os:"linux",Architecture:"amd64",RepoDigests:[args[2]],
+      Config:{Labels:{"org.opencontainers.image.version":bootstrap.version,"org.opencontainers.image.revision":sha,...patch}}}]);
+    return args.at(-1)==="inventory"?JSON.stringify(bootstrap.migrations):bootstrap.version;
+  };
+  verifyPublicImages(bootstrap,sha,run);
+  assert.deepEqual(calls.filter(c=>c[0]==="pull").map(c=>c.at(-1)),[bootstrap.app,bootstrap.worker,bootstrap.gateway]);
+  assert.ok(calls.every(c=>!c.includes("build")&&!c.includes("push")));
+  patch={"org.opencontainers.image.revision":"f".repeat(40)};
+  assert.throws(()=>verifyPublicImages(bootstrap,sha,run),/revision/);
+});
+test("prepare refuses existing candidate tags/releases and public lookup failures before any build", async () => {
+  const {assertUnpublishedVersion}=await import("../scripts/promote-update-release.mjs");
+  const urls=[];
+  await assertUnpublishedVersion("0.2.0",{fetcher:async url=>{urls.push(url);return new Response("",{status:404});}});
+  assert.equal(urls.length,2);
+  for(const status of [200,401,403,500]) {
+    await assert.rejects(assertUnpublishedVersion("0.2.0",{fetcher:async()=>new Response("",{status})}),/existing|lookup/i);
+  }
+});

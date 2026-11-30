@@ -69,11 +69,9 @@ export async function verifiedRecoverySelection(root,jobId,installationId) {
   return selection;
 }
 
-async function recovery(restore) {
-  const plan=await readJson("/managed/intent.json",4*1024*1024),jobId=process.env.ENDER_RECOVERY_JOB;
-  const selection=await verifiedRecoverySelection(paths.backups,jobId,plan.installationId);
+export async function runRecovery(plan,jobId,restore,{docker=new DockerClient(),backupRoot=paths.backups}={}) {
+  const selection=await verifiedRecoverySelection(backupRoot,jobId,plan.installationId);
   if (!restore) {process.stdout.write(selection.image+"\n");return;}
-  const docker=new DockerClient();
   const image=await docker.image(selection.image);
   if (!image || IMAGE_ID.test(selection.image) && selection.image!==plan.originals.app.image
     || IMAGE_REFERENCE.test(selection.image) && !image.RepoDigests?.includes(selection.image)) throw new Error("Verified previous image must be available locally; no source build is allowed");
@@ -133,7 +131,7 @@ if (process.argv[1]?.endsWith("/bootstrap-helper.mjs")) {
       await verifyBackup(paths.backups,{installationId:plan.installationId,jobId:plan.backupId,
         selection:{version:plan.originalVersion,image:plan.originals.app.image}});
     }
-    else if (["recovery-image","recovery"].includes(process.argv[2])) await recovery(process.argv[2]==="recovery");
+    else if (["recovery-image","recovery"].includes(process.argv[2])) await runRecovery(await readJson("/managed/intent.json",4*1024*1024),process.env.ENDER_RECOVERY_JOB,process.argv[2]==="recovery");
     else throw new Error("Unknown bootstrap helper operation");
   } catch { process.stderr.write("Bootstrap filesystem or private backup verification failed.\n"); process.exitCode=1; }
 }
