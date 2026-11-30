@@ -11,7 +11,7 @@ import { INSTALLATION_LABEL, ROLES, assertRegistered, containerFingerprint, requ
 import { paths, controllerPaths, validateBootstrapRelease, validateEndpoint, verifyGatewayMounts } from "./bootstrap-policy.mjs";
 import { inspectLegacy, managedRoot, assertPlainVolume } from "./bootstrap-inspect.mjs";
 import { apiMount, bind, engineSpec, managedProject } from "./bootstrap-compose.mjs";
-import { runIsolated, waitHealthy } from "./bootstrap-container.mjs";
+import { runIsolated, stopGracefully, waitHealthy } from "./bootstrap-container.mjs";
 
 const stages = ["prepared","stopped","infrastructure","backed-up","registered","active"];
 export function assertBootstrapResume(plan, input) {
@@ -91,7 +91,7 @@ function runtimeFor(docker,plan) {
         if (!plan.originals[role]) continue;
         const c=await current(role);
         if (c.State.Running) {
-          await docker.stop(c.Id);
+          await stopGracefully(docker,c.Id);
           const stopped=await current(role);
           if (stopped.State.Running || stopped.State.ExitCode===137 || stopped.State.OOMKilled) throw new Error("Graceful stop was not proved");
         }

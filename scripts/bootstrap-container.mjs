@@ -3,6 +3,26 @@ import { setTimeout } from "node:timers/promises";
 import { CONTAINER_ID } from "../updater/docker.mjs";
 import { INSTALLATION_LABEL } from "../updater/engine-registration.mjs";
 
+// Task 6 stops must never schedule SIGKILL. A bounded client wait may expire
+// while Engine is still waiting for graceful shutdown; that outcome is held
+// for manual inspection, never treated as proof that the writer stopped.
+export async function stopGracefully(docker, id, { timeout = 45_000 } = {}) {
+  try {
+    if (!CONTAINER_ID.test(id)) throw new Error("Invalid container identity");
+    let container = await docker.container(id);
+    if (container?.Id !== id) throw new Error("Container identity changed");
+    if (container.State?.Running === true) {
+      await docker.json("POST", "/containers/" + id + "/stop?t=-1", undefined, { timeout });
+      container = await docker.container(id);
+    }
+    if (container?.Id !== id || container.State?.Running !== false || container.State.Status !== "exited"
+      || container.State.ExitCode === 137 || container.State.OOMKilled) throw new Error("Clean stopped state was not proved");
+    return container;
+  } catch (cause) {
+    throw new Error("Graceful stop is unproven; preserved state requires manual inspection", { cause });
+  }
+}
+
 export async function runIsolated(docker, plan, { image = plan.release.worker, cmd, entrypoint, mounts = [], env = [],
   network = "none", user, capAdd = [], output = false }) {
   const name = "enderchest-bootstrap-"+randomUUID();

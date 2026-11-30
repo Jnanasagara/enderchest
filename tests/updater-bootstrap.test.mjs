@@ -57,17 +57,23 @@ test("manual backup restarts the exact validated worker on failure and refuses a
   const id = "1".repeat(64), backup = "2".repeat(64);
   const calls = [];
   const worker = { Id:id, Image:"sha256:"+"a".repeat(64), Config:{}, HostConfig:{}, NetworkSettings:{Networks:{}}, State:{Running:true} };
-  const client = { container: async () => null, stop: async n => calls.push(["stop",n]),
-    start: async n => calls.push(["start",n]), create: async () => ({Id:backup}),
-    json: async () => ({StatusCode:1}) };
+  let stopped=false;
+  const inspect=async name=>name===id ? {...worker,State:{Running:!stopped,Status:stopped?"exited":"running",ExitCode:0}} : null;
+  const stopOrWait=async(_method,path,status)=>{
+    if(path.endsWith("/stop?t=-1")){calls.push(["stop",id]);stopped=true;return;}
+    return {StatusCode:status};
+  };
+  const client = { container:inspect,
+    start: async n => {calls.push(["start",n]);if(n===id)stopped=false;}, create: async () => ({Id:backup}),
+    json: async(method,path)=>stopOrWait(method,path,1) };
   await assert.rejects(runManualCoordinator(client, worker, "controller", "linux/amd64"));
   assert.deepEqual(calls,[["stop",id],["start",backup],["start",id]]);
   calls.length = 0;
   client.container = async () => worker;
   await assert.rejects(runManualCoordinator(client,worker,"controller","linux/amd64"));
   assert.equal(calls.length,0);
-  client.container=async()=>null;
-  client.json=async()=>({StatusCode:0});
+  client.container=inspect;
+  client.json=async(method,path)=>stopOrWait(method,path,0);
   client.logs=async()=>Buffer.from("Verified EnderChest backup 30000000-0000-4000-8000-000000000003\n");
   const output=await runManualCoordinator(client,worker,"controller","linux/amd64");
   assert.match(output.toString(),/Verified EnderChest backup 30000000/);
@@ -253,4 +259,61 @@ test("isolated Docker gateway state survives restart and Caddy blocks every Gara
   assert.ok(ready,"Disposable Caddy fixture did not become ready");
   for(const method of ["GET","HEAD","OPTIONS"]) assert.equal((await fetch(origin,{method})).status,200);
   for(const method of ["PUT","POST","PATCH","DELETE"]) assert.equal((await fetch(origin+"/bucket/key?X-Amz-Signature=signed-old-write",{method,body:"fixture"})).status,405);
+});
+
+test("graceful stop sends Docker t=-1 and requires the exact container to be cleanly stopped", async t => {
+  const {stopGracefully}=await import("../scripts/bootstrap-container.mjs");
+  const {DockerClient}=await import("../updater/docker.mjs");
+  const {createServer}=await import("node:http");
+  const {once}=await import("node:events");
+  const id="3".repeat(64),requests=[];
+  let running=true;
+  const server=createServer((req,res)=>{
+    requests.push(req.method+" "+req.url);
+    if(req.url.endsWith("/json")) {res.setHeader("content-type","application/json");res.end(JSON.stringify({Id:id,State:{Running:running,Status:running?"running":"exited",ExitCode:0,OOMKilled:false}}));}
+    else {running=false;res.statusCode=204;res.end();}
+  });
+  server.listen(0,"127.0.0.1");await once(server,"listening");
+  t.after(()=>{server.closeAllConnections();server.close();});
+  const docker=new DockerClient({host:"127.0.0.1",port:server.address().port});
+  const stopped=await stopGracefully(docker,id);
+  assert.equal(stopped.State.Running,false);
+  assert.deepEqual(requests,[`GET /v1.48/containers/${id}/json`,`POST /v1.48/containers/${id}/stop?t=-1`,`GET /v1.48/containers/${id}/json`]);
+});
+
+test("bounded graceful-stop timeout leaves adoption prepared without infrastructure or backup", async t => {
+  const {stopGracefully}=await import("../scripts/bootstrap-container.mjs");
+  const {adoptInstallation}=await import("../scripts/bootstrap-updater.mjs");
+  const {DockerClient}=await import("../updater/docker.mjs");
+  const {createServer}=await import("node:http");
+  const {once}=await import("node:events");
+  const id="4".repeat(64),requests=[];
+  const server=createServer((req,res)=>{
+    requests.push(req.method+" "+req.url);
+    if(req.url.endsWith("/json")) {res.setHeader("content-type","application/json");res.end(JSON.stringify({Id:id,State:{Running:true,Status:"running",ExitCode:0,OOMKilled:false}}));}
+    // An unfinished stop has no response. Docker's t=-1 must never escalate.
+  });
+  server.listen(0,"127.0.0.1");await once(server,"listening");
+  t.after(()=>{server.closeAllConnections();server.close();});
+  const docker=new DockerClient({host:"127.0.0.1",port:server.address().port});
+  const plan={stage:"prepared"},advanced=[];
+  await assert.rejects(adoptInstallation(plan,{
+    assertOriginals:async()=>{},stopOriginals:()=>stopGracefully(docker,id,{timeout:40}),
+    infrastructure:async()=>advanced.push("infrastructure"),backup:async()=>advanced.push("backup"),save:async()=>advanced.push("save")
+  }),/manual|unproven/i);
+  assert.equal(plan.stage,"prepared");assert.deepEqual(advanced,[]);
+  assert.deepEqual(requests,[`GET /v1.48/containers/${id}/json`,`POST /v1.48/containers/${id}/stop?t=-1`]);
+  assert.equal((await docker.container(id)).State.Running,true);
+});
+
+test("manual coordinator never starts when worker stop is unproven and still restarts the exact worker", async () => {
+  const {runManualCoordinator}=await import("../scripts/managed-operations.mjs");
+  const id="5".repeat(64),calls=[];
+  const worker={Id:id,Image:"sha256:"+"a".repeat(64),Config:{},HostConfig:{},NetworkSettings:{Networks:{}},State:{Running:true,Status:"running",ExitCode:0}};
+  const docker={container:async name=>name===id?worker:null,
+    json:async(_method,path)=>{calls.push(path);return undefined;},
+    stop:async()=>calls.push("finite-stop"),create:async()=>{calls.push("create");return{Id:"6".repeat(64)};},
+    start:async name=>calls.push("start:"+name)};
+  await assert.rejects(runManualCoordinator(docker,worker,"controller","linux/amd64"),/manual|unproven/i);
+  assert.deepEqual(calls,[`/containers/${id}/stop?t=-1`,"start:"+id]);
 });

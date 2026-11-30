@@ -560,3 +560,57 @@ test("the receipt window keeps 256 requests and an evicted watch nonce cannot gr
   assert.deepEqual(await readdir(f.config.paths.requests), []);
   assert.deepEqual((await json(authPath))[jobId], originalGrants);
 });
+
+test("managed operations leave a known active update running without STOP or coordinator creation", async t => {
+  const {runManagedOperation}=await import("../scripts/managed-operations.mjs");
+  const f=await fixture(t);
+  await f.controller.tick();
+  f.now+=7*day;
+  await f.until(state=>state.activeJob?.phase==="warning");
+  f.config.engine.dockerId="fixture-engine";
+  const calls=[];
+  const docker={info:async()=>({ID:"fixture-engine"}),
+    json:async()=>calls.push("STOP"),stop:async()=>calls.push("STOP"),create:async()=>calls.push("create"),start:async()=>calls.push("start")};
+  for(const operation of ["start","publish","backup","recovery"]) {
+    await assert.rejects(runManagedOperation(operation,{stage:"active"},f.config,docker),/active job/);
+  }
+  assert.deepEqual(calls,[]);
+  const busy=await json(join(f.config.paths.journal,"state.json"));
+  assert.equal(busy.activeJob.phase,"warning");
+  await f.controller.close();
+  await writeFile(join(f.config.paths.journal,"state.json"),JSON.stringify({...busy,activeJob:null}));
+  await writeFile(join(f.config.paths.journal,"manual-backup.json"),"{}");
+  for(const operation of ["start","backup"]) {
+    await assert.rejects(runManagedOperation(operation,{stage:"active"},f.config,docker),/unfinished/);
+  }
+  assert.deepEqual(calls,[]);
+});
+
+test("a job that appears during graceful worker stop is refused under flock and restarts the worker", async t => {
+  const {runManagedOperation}=await import("../scripts/managed-operations.mjs");
+  const {engineFixture}=await import("./fixtures/updater-test-engine.mjs");
+  const {cp}=await import("node:fs/promises");
+  const f=await fixture(t);
+  await f.controller.tick();
+  f.now+=7*day;
+  await f.until(state=>state.activeJob?.phase==="warning");
+  const busy=await json(join(f.config.paths.journal,"state.json"));
+  await f.controller.close();
+  const registered=await engineFixture(t);
+  const config={...f.config,...registered.config};
+  busy.installationId=config.installationId;
+  const statePath=join(config.paths.journal,"state.json");
+  await writeFile(statePath,JSON.stringify({...busy,activeJob:null}));
+  await cp(join(f.config.paths.journal,"catalogs"),join(config.paths.journal,"catalogs"),{recursive:true});
+  const calls=[],worker=registered.services.get("worker");
+  const docker={info:async()=>({ID:config.engine.dockerId}),container:async id=>[...registered.services.values()].find(c=>c.Id===id || c.Name==="/"+id),
+    json:async(method,path)=>{
+      calls.push(method+" "+path);
+      assert.equal(path,`/containers/${worker.Id}/stop?t=-1`);
+      worker.State={Running:false,Status:"exited",ExitCode:0};
+      await writeFile(statePath,JSON.stringify(busy));
+    },
+    start:async id=>calls.push("start:"+id),create:async()=>calls.push("create")};
+  await assert.rejects(runManagedOperation("start",{stage:"active"},config,docker),/active job/);
+  assert.deepEqual(calls,[`POST /containers/${worker.Id}/stop?t=-1`,"start:"+worker.Id]);
+});

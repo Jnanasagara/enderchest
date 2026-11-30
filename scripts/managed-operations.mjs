@@ -10,7 +10,7 @@ export async function runManualCoordinator(docker, worker, workerName, platform)
   const spec = manualBackupSpec(worker);
   let oneShot;
   try {
-    await docker.stop(worker.Id);
+    await stopGracefully(docker,worker.Id);
     const created = await docker.create(name, spec, platform);
     if (!CONTAINER_ID.test(created?.Id)) throw new Error("Invalid backup coordinator identity");
     oneShot = created.Id;
@@ -39,14 +39,24 @@ import { readJson } from "../updater/state.mjs";
 import { idleJournalVersion, lockJournal } from "../updater/controller.mjs";
 import { lstat } from "node:fs/promises";
 import { paths } from "./bootstrap-policy.mjs";
-import { runIsolated } from "./bootstrap-container.mjs";
+import { runIsolated, stopGracefully } from "./bootstrap-container.mjs";
 import { apiMount, bind } from "./bootstrap-compose.mjs";
+
+async function assertIdle(config) {
+  if (await lstat(join(config.paths.journal,MANUAL_BACKUP_FILE)).then(()=>true,e=>{if(e.code==="ENOENT")return false;throw e;})) {
+    throw new Error("A manual backup or recovery is unfinished");
+  }
+  await idleJournalVersion(config);
+}
 
 export async function runManagedOperation(command,plan,config,docker=new DockerClient()) {
   if (plan?.stage!=="active") throw new Error("Managed adoption is incomplete; rerun enable-updates with the original reviewed release");
   if (!["check","health","start","publish","backup","recovery-image","recovery"].includes(command)) throw new Error("Unknown managed operation");
   if ((await docker.info()).ID!==config.engine.dockerId) throw new Error("Selected Docker Engine changed");
-  const selected=await readJson("/managed/selection/selection.json",4096);
+  // This read-only check avoids interrupting a known active job. The same
+  // journal is checked again under flock after stopping to close the race.
+  if (!["check","health"].includes(command)) await assertIdle(config);
+  const selected=await readJson(join(config.engine.selectionRoot,"selection.json"),4096);
   if (selected.installationId!==config.installationId) throw new Error("Selection identity differs from registration");
   const services={};
   for (const role of ROLES) {
@@ -68,12 +78,10 @@ export async function runManagedOperation(command,plan,config,docker=new DockerC
   }
   const worker=services.worker;
   try {
-    if (worker.State.Running) await docker.stop(worker.Id);
-    const lock=await lockJournal("/managed/journal");
+    await stopGracefully(docker,worker.Id);
+    const lock=await lockJournal(config.paths.journal);
     try {
-      const local={...config,paths:{...config.paths,journal:"/managed/journal"}};
-      await idleJournalVersion(local);
-      if (await lstat(join(local.paths.journal,MANUAL_BACKUP_FILE)).then(()=>true,e=>{if(e.code==="ENOENT")return false;throw e;})) throw new Error("A manual backup or recovery is unfinished");
+      await assertIdle(config);
       if (["recovery-image","recovery"].includes(command)) {
         // Verify the entire private backup before returning its previous image.
         // Restoration itself is always an explicit isolated recovery action.
@@ -104,7 +112,12 @@ if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
     const plan=await readJson("/managed/intent.json",4*1024*1024);
     const self=await new DockerClient().container(hostname());
     if (self.Config.Image!==plan.release.worker) throw new Error("Unreviewed managed operations toolkit");
-    await runManagedOperation(process.argv[2],plan,await readJson("/managed/config/config.json",1024*1024));
+    const config=await readJson("/managed/config/config.json",1024*1024);
+    // Rebase only the local toolkit's reads; persisted worker registration is
+    // unchanged and the one-shot still reads its original mounted config.
+    const local={...config,paths:{...config.paths,journal:"/managed/journal"},
+      engine:{...config.engine,selectionRoot:"/managed/selection"}};
+    await runManagedOperation(process.argv[2],plan,local);
     if (!["recovery-image","recovery"].includes(process.argv[2])) process.stdout.write("Managed "+process.argv[2]+" completed using the durable selection.\n");
   } catch(e) {process.stderr.write("Managed operation stopped: "+e.message+"\n");process.exitCode=1;}
 }
