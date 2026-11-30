@@ -33,7 +33,9 @@ function releaseStatus(snapshot: UpdatesSnapshot) {
   return snapshot.availableRelease ? "Compatible update available" : "Up to date";
 }
 
-function ConfirmUpdate({ version, onClose, onInstall }: { version: string; onClose: () => void; onInstall: () => void }) {
+function ConfirmUpdate({ version, previousVersion, onClose, onInstall }: {
+  version: string; previousVersion?: string; onClose: () => void; onInstall: () => void;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const element = dialog.current;
@@ -42,12 +44,14 @@ function ConfirmUpdate({ version, onClose, onInstall }: { version: string; onClo
 
   return <dialog className="dialog update-confirm" ref={dialog} onClose={onClose} aria-labelledby="confirm-update">
     <h2 id="confirm-update">Install v{version}?</h2>
+    {previousVersion && <p className="dialog-copy">The earlier request for v{previousVersion} may still run.
+      Approving v{version} replaces the request this tab tracks. The updater runs one installation at a time.</p>}
     <p className="dialog-copy">Maintenance can begin shortly after approval. EnderChest waits for active operations,
       creates and verifies a backup, and temporarily closes access while it installs this release.</p>
     <form method="dialog" className="update-actions">
       <button className="secondary-button">Back</button>
       <button type="button" className="primary-button" onClick={() => { dialog.current?.close(); onInstall(); }}>
-        Install v{version}
+        {previousVersion ? "Replace approval and install" : "Install"} v{version}
       </button>
     </form>
   </dialog>;
@@ -85,8 +89,9 @@ export default function UpdatesDashboard({ refreshSignal }: { refreshSignal: num
     : trackedProgress ?? (!active && !finished && trackedJobId ? { state: "waiting" } as const : null);
   const shownJob = trackedProgress?.state === "job" ? trackedProgress.job : active ?? finished;
   const waitingForApproval = trackedCommand !== "watch" && shownProgress?.state === "waiting";
+  const pendingApproval = unconfirmed?.command === "install" && !candidateFinished ? unconfirmed : null;
   const canInstall = ready && snapshot.catalogStatus === "checked" && !!available && !active && !waitingForApproval
-    && (!unconfirmed || unconfirmed.command === "watch" || !!candidateFinished);
+    && pendingApproval?.targetVersion !== available.version;
   const canWatch = ready && active && !unconfirmed && (active.id !== trackedJobId || progress?.state === "denied");
   const canRecoverWatch = ready && unconfirmed && watchTarget?.id === candidateJobId && (delivery || candidateFinished);
 
@@ -179,7 +184,8 @@ export default function UpdatesDashboard({ refreshSignal }: { refreshSignal: num
         </ul>
       </> : <p className="update-detail">{snapshot?.availability === "ready" ? "No completed update attempts yet." : "Update history unavailable."}</p>}
     </section>
-    {confirmation && <ConfirmUpdate version={confirmation} onClose={() => setConfirmation(null)}
+    {confirmation && <ConfirmUpdate version={confirmation} previousVersion={pendingApproval?.targetVersion}
+      onClose={() => setConfirmation(null)}
       onInstall={() => void submit({ command: "install", targetVersion: confirmation })} />}
   </div>;
 }

@@ -79,6 +79,11 @@ async function fixture(t, { persistQueue = false } = {}) {
           res.end(JSON.stringify({ error: deniedStatus === 401 ? "Unauthorized" : "CSRF validation failed" }));
           return;
         }
+        if (conflict) {
+          res.statusCode = 409;
+          res.end(JSON.stringify(conflict));
+          return;
+        }
         if (persistQueue) {
           const entry = { ...body, actorUserId, requestedAt: iso(Date.now()),
             statusTokenHash: createHash("sha256").update(req.headers.authorization.slice(7)).digest("hex") };
@@ -95,8 +100,8 @@ async function fixture(t, { persistQueue = false } = {}) {
             return;
           }
         }
-        res.statusCode = conflict ? 409 : 202;
-        res.end(JSON.stringify(conflict ?? { jobId: body.jobId }));
+        res.statusCode = 202;
+        res.end(JSON.stringify({ jobId: body.jobId }));
       } else {
         res.end(JSON.stringify(snapshot));
       }
@@ -591,3 +596,106 @@ test("a recorded terminal update with no grant proof leaves future exact-version
   await visible(page.getByRole("dialog", { name: "Install v0.1.7?" }));
   assert.equal(f.posts.length, 1);
 });
+
+for (const oldQueued of [false, true]) {
+  test(`replacing an unconfirmed install after loss ${oldQueued ? "after" : "before"} enqueue requires exact approval`, {
+    skip: !browserPath && "A local Chromium browser is required", timeout: 35_000,
+  }, async t => {
+    const f = await fixture(t, { persistQueue: true });
+    const held = { jobId: randomUUID(), token: randomBytes(32).toString("base64url"), requestedAt: f.now, observed: true };
+    const page = await f.browser.newPage();
+    await page.goto(f.base + "/admin");
+    await page.evaluate(({ key, held }) => sessionStorage.setItem(key, JSON.stringify(held)), { key: storageKey, held });
+    const stored = key => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), key);
+    const updates = page.getByRole("button", { name: "Updates", exact: true });
+    const update = page.getByRole("button", { name: "Update now", exact: true });
+    const retry = page.getByRole("button", { name: "Retry v0.1.6 approval", exact: true });
+    await updates.click();
+    if (oldQueued) {
+      f.dropNextResponse();
+    } else {
+      await page.route("**/api/admin/updates", route =>
+        route.request().method() === "POST" ? route.abort("failed") : route.continue());
+    }
+    await update.click();
+    await page.getByRole("button", { name: "Install v0.1.6", exact: true }).click();
+    await visible(page.getByText(/request result is unknown/i));
+    const old = await stored(submissionKey);
+    if (!oldQueued) await page.unroute("**/api/admin/updates");
+    assert.equal(old.request.targetVersion, "0.1.6");
+    assert.deepEqual(await f.queued(), oldQueued ? [old.request.jobId + ".json"] : []);
+
+    const release = { version: "0.1.7", notes: "New signed target.", publishedAt: iso(f.now), deadline: iso(f.now + 7 * 86_400_000) };
+    await f.setSnapshot({ availableRelease: release, latestRelease: { ...release, compatibility: "compatible" } });
+    if (!oldQueued) {
+      f.setConflict({ code: "request-rejected", error: "Check for updates and confirm the currently available version." });
+      await retry.click();
+      await visible(page.getByRole("alert").getByText(/confirm the currently available version/i));
+      assert.deepEqual(f.posts[0].body, old.request);
+      assert.equal(f.posts[0].headers.authorization, "Bearer " + old.capability.token);
+      assert.deepEqual(await f.queued(), []);
+      f.setConflict(null);
+    }
+    await page.reload();
+    await updates.click();
+    await visible(retry);
+    await visible(page.getByText("Compatible release v0.1.7", { exact: true }));
+    await visible(page.getByText("Progress access expired or was revoked."));
+    assert.deepEqual(await stored(submissionKey), old);
+    assert.equal(await update.isEnabled(), true, "The newly eligible release can be confirmed");
+    await update.click();
+    const dialog = page.getByRole("dialog", { name: "Install v0.1.7?" });
+    await visible(dialog.getByText(/v0\.1\.6.*may still run/i));
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    assert.deepEqual(await stored(submissionKey), old);
+    assert.deepEqual(await stored(storageKey), held);
+    assert.equal(f.posts.length, 1);
+
+    const confirm = dialog.getByRole("button", { name: /v0\.1\.7/ });
+    if (!oldQueued) {
+      await page.evaluate(key => {
+        const setItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (name, value) {
+          if (name === key) {
+            Storage.prototype.setItem = setItem;
+            throw new DOMException("Storage full", "QuotaExceededError");
+          }
+          return setItem.call(this, name, value);
+        };
+      }, submissionKey);
+      await update.click();
+      await confirm.click();
+      await visible(page.getByRole("alert").getByText(/allow session storage/i));
+      assert.deepEqual(await stored(submissionKey), old);
+      assert.equal(f.posts.length, 1);
+    }
+    await update.click();
+    if (oldQueued) {
+      // The worker starts the first job between confirmation and API validation.
+      await f.setSnapshot({ activeJob: { id: old.request.jobId, targetVersion: "0.1.6", trigger: "administrator",
+        phase: "pull", createdAt: iso(f.now), updatedAt: iso(f.now) } });
+      f.setConflict({ code: "request-rejected", error: "An update is already in progress." });
+    }
+    await confirm.click();
+    if (oldQueued) {
+      await visible(page.getByRole("alert").getByText(/already in progress/i));
+      assert.deepEqual(await stored(submissionKey), old);
+      assert.deepEqual(await f.queued(), [old.request.jobId + ".json"]);
+      await visible(page.getByText("Downloading verified release", { exact: true }));
+      assert.equal(await update.isEnabled(), false);
+    } else {
+      await visible(page.getByText(/request queued/i));
+      const replacement = await stored(submissionKey);
+      assert.deepEqual(replacement.request, f.posts[1].body);
+      assert.equal(replacement.capability.token, f.posts[1].headers.authorization.slice(7));
+      assert.equal(replacement.delivery, "queued");
+      assert.deepEqual(await f.queued(), [replacement.request.jobId + ".json"]);
+    }
+    assert.equal(f.posts.length, 2);
+    assert.deepEqual(f.posts[1].body, { command: "install", jobId: f.posts[1].body.jobId, targetVersion: "0.1.7" });
+    assert.notEqual(f.posts[1].body.jobId, old.request.jobId);
+    assert.notEqual(f.posts[1].headers.authorization, "Bearer " + old.capability.token);
+    assert.deepEqual(await stored(storageKey), held);
+  });
+}

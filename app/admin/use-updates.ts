@@ -104,6 +104,8 @@ export function useUpdates(refreshSignal: number) {
     setActionError("");
     setSignInRequired(false);
     setActionNote("");
+    const replacedApproval = !retry && action.command === "install" && unconfirmed?.request.command === "install"
+      && action.targetVersion !== unconfirmed.request.targetVersion ? unconfirmed : null;
     let submission = retry;
     try {
       const jobId = retry?.request.jobId ?? newUpdateId();
@@ -134,9 +136,12 @@ export function useUpdates(refreshSignal: number) {
           // request. Only a contradictory durable identity can do so.
           const definitive = error.code === "request-identity-conflict"
             || (!retry && (error.status < 500 || error.code === "request-rejected"));
-          if (submission && definitive) {
-            try { discardUpdateSubmission(submission); } catch { /* Keep the held grant. */ }
-            setUnconfirmed(null);
+          if (submission && definitive && restoreUpdateSubmission()?.capability.token === submission.capability.token) {
+            try {
+              if (replacedApproval) storeUpdateSubmission(replacedApproval);
+              else discardUpdateSubmission(submission);
+              setUnconfirmed(replacedApproval);
+            } catch { /* Continue tracking the persisted submission. */ }
           }
           setActionError(error.message);
           setSignInRequired((error.status === 401 || error.status === 403) && !definitive);
