@@ -65,7 +65,7 @@ async function fixture(t) {
     })),
     eraseHeartbeat: () => unlink(join(statusRoot, "worker-health.json")),
     read: async id => JSON.parse(await readFile(join(queue, id + ".json"), "utf8")),
-    route({ signedIn = true, active = true, admin = true, installed = true } = {}) {
+    route({ signedIn = true, active = true, admin = true, installed = true, queueState = {} } = {}) {
       const sql = {
         query: async (statement, params) => {
           if (statement.includes("DELETE FROM sessions")) return [];
@@ -93,7 +93,7 @@ async function fixture(t) {
         "node:path": { join: (directory, ...segments) => join(directory === "/var/lib/enderchest" ? root : directory, ...segments) },
         "@/package.json": { default: { version: appVersion } },
         "node:process": { env: installed ? { ENDER_UPDATE_INSTALLATION_ID: installationId } : {} },
-        "@/updater/state.mjs": state,
+        "@/updater/state.mjs": { ...state, ...queueState },
         "@/updater/public-status.mjs": status,
         "@/updater/releases.mjs": releases,
         "@/updater/policy.mjs": policy,
@@ -245,11 +245,11 @@ test("consumed approval evidence binds its bearer and actor while a legacy job s
   await f.receipt(action);
   const wrongBearer = await route.POST(request(action, { capability: Buffer.alloc(32, 7).toString("base64url") }));
   assert.equal(wrongBearer.status, 409);
-  assert.equal((await wrongBearer.json()).code, "request-rejected");
+  assert.equal((await wrongBearer.json()).code, "request-identity-conflict");
   await f.receipt(action, token, randomUUID());
   const wrongActor = await route.POST(request(action));
   assert.equal(wrongActor.status, 409);
-  assert.equal((await wrongActor.json()).code, "request-rejected");
+  assert.equal((await wrongActor.json()).code, "request-identity-conflict");
   assert.deepEqual(await readdir(f.queue), []);
 });
 
@@ -267,6 +267,48 @@ test("the exact queued approval is acknowledged even when a competing job appear
   assert.equal((await route.POST(request(action))).status, 202);
   assert.deepEqual(await f.read(action.jobId), original);
   assert.deepEqual(await readdir(f.queue), [action.jobId + ".json"]);
+});
+
+test("a consumed conflicting identity wins over a later linked request and its exact retry", async t => {
+  const f = await fixture(t);
+  const action = install();
+  const otherBearer = Buffer.alloc(32, 7).toString("base64url");
+  let resume, entered;
+  const paused = new Promise(resolve => { resume = resolve; });
+  const publishing = new Promise(resolve => { entered = resolve; });
+  const late = f.route({ queueState: { enqueueRequest: async (directory, entry) => {
+    entered();
+    await paused;
+    return state.enqueueRequest(directory, entry);
+  } } }).POST(request(action));
+  await publishing;
+  try {
+    assert.equal((await f.route().POST(request(action, { capability: otherBearer }))).status, 202);
+    await f.receipt(action, otherBearer);
+    await unlink(join(f.queue, action.jobId + ".json"));
+  } finally {
+    resume();
+  }
+  const lateReply = await late;
+  assert.equal(lateReply.status, 409);
+  assert.equal((await lateReply.json()).code, "request-identity-conflict");
+  assert.equal((await f.read(action.jobId)).statusTokenHash, hash(token));
+  const retry = await f.route().POST(request(action));
+  assert.equal(retry.status, 409);
+  assert.equal((await retry.json()).code, "request-identity-conflict");
+});
+
+test("a matching queue read rechecks receipts before returning its acknowledgment", async t => {
+  const f = await fixture(t);
+  const action = install();
+  assert.equal((await f.route().POST(request(action))).status, 202);
+  const route = f.route({ queueState: { syncDirectory: async directory => {
+    await state.syncDirectory(directory);
+    await f.receipt(action, Buffer.alloc(32, 7).toString("base64url"));
+  } } });
+  const reply = await route.POST(request(action));
+  assert.equal(reply.status, 409);
+  assert.equal((await reply.json()).code, "request-identity-conflict");
 });
 
 test("a missing queue directory reports definite rejection before publication", async t => {

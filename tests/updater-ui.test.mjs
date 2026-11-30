@@ -15,6 +15,7 @@ import { atomicWriteJson, enqueueRequest, readRequest } from "../updater/state.m
 
 const iso = value => new Date(value).toISOString();
 const storageKey = "enderchest.update-progress.v1";
+const submissionKey = "enderchest.update-submission.v1";
 const browserPath = [process.env.CHROME_PATH, chromium.executablePath(), "/opt/brave.com/brave/brave",
   "/usr/bin/chromium", "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"].find(path => path && existsSync(path));
 
@@ -63,6 +64,7 @@ async function fixture(t, { persistQueue = false } = {}) {
   };
   const posts = [];
   let conflict = null;
+  let deniedStatus = null;
   let dropNextResponse = false;
   const backend = createServer(async (req, res) => {
     if (req.url === "/api/admin/updates") {
@@ -72,6 +74,11 @@ async function fixture(t, { persistQueue = false } = {}) {
         for await (const chunk of req) chunks.push(chunk);
         const body = JSON.parse(Buffer.concat(chunks));
         posts.push({ body, headers: req.headers });
+        if (deniedStatus) {
+          res.statusCode = deniedStatus;
+          res.end(JSON.stringify({ error: deniedStatus === 401 ? "Unauthorized" : "CSRF validation failed" }));
+          return;
+        }
         if (persistQueue) {
           const entry = { ...body, actorUserId, requestedAt: iso(Date.now()),
             statusTokenHash: createHash("sha256").update(req.headers.authorization.slice(7)).digest("hex") };
@@ -138,6 +145,7 @@ async function fixture(t, { persistQueue = false } = {}) {
   browser = await chromium.launch({ executablePath: browserPath, headless: true });
   return {
     browser, base, now, version, notice, posts, setSnapshot, setConflict: value => { conflict = value; },
+    denyPost: status => { deniedStatus = status; },
     dropNextResponse: () => { dropNextResponse = true; },
     queued: () => readdir(requests),
     setGrant: (jobId, token) => put("status-auth.json", token ? {
@@ -344,9 +352,9 @@ test("late automatic watch grants reach the open admin and gateway pages without
   await admin.getByRole("button", { name: "Updates", exact: true }).click();
   await admin.getByRole("button", { name: "Track progress during maintenance", exact: true }).click();
   await visible(admin.getByText(/waiting for the updater/i));
-  const held = await admin.evaluate(key => sessionStorage.getItem(key), storageKey);
+  const candidate = await admin.evaluate(key => sessionStorage.getItem(key), submissionKey);
   const gatewayPage = await context.newPage();
-  await gatewayPage.addInitScript(({ key, held }) => sessionStorage.setItem(key, held), { key: storageKey, held });
+  await gatewayPage.addInitScript(({ key, candidate }) => sessionStorage.setItem(key, candidate), { key: submissionKey, candidate });
   await gatewayPage.clock.install({ time: new Date(f.now) });
   await f.notice(true);
   assert.equal((await gatewayPage.goto(f.base + "/admin")).status(), 503);
@@ -359,7 +367,7 @@ test("late automatic watch grants reach the open admin and gateway pages without
     ]);
     await visible(page.getByText(/waiting for the updater/i));
   }
-  const token = JSON.parse(held).token;
+  const token = JSON.parse(candidate).capability.token;
   assert.equal(f.posts.length, 1);
   assert.deepEqual(f.posts[0].body, { command: "watch", jobId: f.posts[0].body.jobId, targetJobId: job.id });
   await Promise.all([f.setGrant(job.id, token), f.setSnapshot({
@@ -443,6 +451,7 @@ for (const loss of ["before enqueue", "after enqueue"]) {
     ]);
     assert.equal(reply.status(), 202);
     await visible(page.getByText(/waiting for the updater/i));
+    assert.deepEqual(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), storageKey), held);
     const retried = f.posts.at(-1);
     assert.deepEqual(retried.body, firstAttempt.body);
     assert.equal(retried.headers.authorization, firstAttempt.authorization);
@@ -481,4 +490,104 @@ test("an unconfirmed install can gain protected status on the read-only maintena
   assert.equal(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)).observed, storageKey), true);
   assert.equal(f.posts.length, 1);
   assert.doesNotMatch(page.url() + await page.content(), new RegExp(token));
+});
+
+for (const deniedStatus of [401, 403]) {
+  test(`a retry-local ${deniedStatus} preserves an earlier lost approval through reload and protected status`, {
+    skip: !browserPath && "A local Chromium browser is required", timeout: 35_000,
+  }, async t => {
+    const f = await fixture(t, { persistQueue: true });
+    const held = { jobId: randomUUID(), token: randomBytes(32).toString("base64url"), requestedAt: f.now, observed: true };
+    const page = await f.browser.newPage();
+    await page.addInitScript(({ key, held }) => {
+      if (!sessionStorage.getItem(key)) sessionStorage.setItem(key, JSON.stringify(held));
+    }, { key: storageKey, held });
+    f.dropNextResponse();
+    await page.goto(f.base + "/admin");
+    await page.getByRole("button", { name: "Updates", exact: true }).click();
+    await page.getByRole("button", { name: "Update now", exact: true }).click();
+    await page.getByRole("button", { name: "Install v0.1.6", exact: true }).click();
+    await visible(page.getByText(/request result is unknown/i));
+    const initial = f.posts[0];
+    const candidate = await page.evaluate(key => sessionStorage.getItem(key), submissionKey);
+    f.denyPost(deniedStatus);
+    await page.getByRole("button", { name: "Retry v0.1.6 approval", exact: true }).click();
+    await visible(page.getByRole("alert").getByText(deniedStatus === 401 ? /Unauthorized/i : /CSRF validation failed/i));
+    assert.equal(await page.evaluate(key => sessionStorage.getItem(key), submissionKey), candidate);
+    assert.deepEqual(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), storageKey), held);
+    assert.deepEqual(f.posts[1].body, initial.body);
+    assert.deepEqual(await f.queued(), [initial.body.jobId + ".json"]);
+    await page.reload();
+    await page.getByRole("button", { name: "Updates", exact: true }).click();
+    await visible(page.getByRole("button", { name: "Retry v0.1.6 approval", exact: true }));
+    const token = initial.headers.authorization.slice(7);
+    await Promise.all([f.setGrant(initial.body.jobId, token), f.setSnapshot({
+      activeJob: { id: initial.body.jobId, targetVersion: f.version, trigger: "administrator", phase: "pull",
+        createdAt: iso(f.now), updatedAt: iso(f.now) },
+    })]);
+    await visible(page.getByText("Downloading verified release", { exact: true }));
+    await page.waitForFunction(({ key, token }) => JSON.parse(sessionStorage.getItem(key))?.token === token,
+      { key: storageKey, token });
+    assert.equal(await page.evaluate(key => sessionStorage.getItem(key), submissionKey), null);
+  });
+}
+
+test("a watch republished without an aged receipt keeps its prior grant and allows explicit access recovery", {
+  skip: !browserPath && "A local Chromium browser is required", timeout: 35_000,
+}, async t => {
+  const f = await fixture(t, { persistQueue: true });
+  const target = { id: randomUUID(), targetVersion: f.version, trigger: "deadline", phase: "pull",
+    createdAt: iso(f.now), updatedAt: iso(f.now) };
+  const held = { jobId: randomUUID(), token: randomBytes(32).toString("base64url"), requestedAt: f.now, observed: true };
+  const watched = { request: { command: "watch", jobId: randomUUID(), targetJobId: target.id },
+    capability: { jobId: target.id, token: randomBytes(32).toString("base64url"),
+      requestedAt: f.now - 3 * 86_400_000, observed: false, command: "watch" } };
+  await Promise.all([f.setSnapshot({ activeJob: target }), f.setGrant(held.jobId, held.token)]);
+  const page = await f.browser.newPage();
+  await page.addInitScript(({ key, watchedKey, held, watched }) => {
+    sessionStorage.setItem(key, JSON.stringify(held));
+    sessionStorage.setItem(watchedKey, JSON.stringify(watched));
+  }, { key: storageKey, watchedKey: submissionKey, held, watched });
+  await page.goto(f.base + "/admin");
+  await page.getByRole("button", { name: "Updates", exact: true }).click();
+  await page.getByRole("button", { name: "Retry progress request", exact: true }).click();
+  await visible(page.getByText(/waiting for the updater/i));
+  assert.deepEqual(f.posts[0].body, watched.request);
+  assert.deepEqual(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), storageKey), held);
+  assert.equal(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)).delivery, submissionKey), "queued");
+  const recovery = page.getByRole("button", { name: "Request new progress access for v0.1.6", exact: true });
+  await recovery.click();
+  await page.waitForFunction(({ key, first }) => JSON.parse(sessionStorage.getItem(key))?.request.jobId !== first,
+    { key: submissionKey, first: watched.request.jobId });
+  const replacement = await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), submissionKey);
+  assert.equal(replacement.request.targetJobId, target.id);
+  assert.deepEqual(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), storageKey), held);
+  await f.setGrant(target.id, replacement.capability.token);
+  await page.waitForFunction(({ key, token }) => JSON.parse(sessionStorage.getItem(key))?.token === token,
+    { key: storageKey, token: replacement.capability.token });
+});
+
+test("a recorded terminal update with no grant proof leaves future exact-version approval available", {
+  skip: !browserPath && "A local Chromium browser is required", timeout: 30_000,
+}, async t => {
+  const f = await fixture(t);
+  const held = { jobId: randomUUID(), token: randomBytes(32).toString("base64url"), requestedAt: f.now, observed: true };
+  const page = await f.browser.newPage();
+  await page.addInitScript(({ key, held }) => sessionStorage.setItem(key, JSON.stringify(held)), { key: storageKey, held });
+  await page.goto(f.base + "/admin");
+  await page.getByRole("button", { name: "Updates", exact: true }).click();
+  await page.getByRole("button", { name: "Update now", exact: true }).click();
+  await page.getByRole("button", { name: "Install v0.1.6", exact: true }).click();
+  await visible(page.getByText(/waiting for the updater/i));
+  const approved = f.posts[0].body;
+  const release = { version: "0.1.7", notes: "New signed target.", publishedAt: iso(f.now), deadline: iso(f.now + 7 * 86_400_000) };
+  await f.setSnapshot({ availableRelease: release, latestRelease: { ...release, compatibility: "compatible" },
+    history: [{ id: approved.jobId, targetVersion: approved.targetVersion, trigger: "administrator", phase: "failed",
+      createdAt: iso(f.now), updatedAt: iso(f.now) }] });
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await visible(page.getByText("The update ended. Progress access is still unconfirmed."));
+  assert.deepEqual(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), storageKey), held);
+  await page.getByRole("button", { name: "Update now", exact: true }).click();
+  await visible(page.getByRole("dialog", { name: "Install v0.1.7?" }));
+  assert.equal(f.posts.length, 1);
 });

@@ -529,20 +529,34 @@ test("receipt publication failure leaves the exact queue file until restart repu
   assert.deepEqual(await readdir(f.config.paths.requests), []);
 });
 
-test("the receipt projection keeps the latest 256 requests and preserves older consumed nonces", async t => {
+test("the receipt window keeps 256 requests and an evicted watch nonce cannot grant a second bearer", async t => {
   const f = await fixture(t);
-  const requests = Array.from({ length: 256 }, () => f.request("check"));
+  f.now += 7 * day;
+  const warning = await f.until(snapshot => snapshot.activeJob?.phase === "warning");
+  const jobId = warning.activeJob.id;
+  const watch = { ...f.request("check"), command: "watch", targetJobId: jobId, statusTokenHash: "c".repeat(64) };
+  await f.controller.submit(watch);
+  await f.controller.tick();
+  const requests = Array.from({ length: 255 }, () => f.request("check"));
   await Promise.all(requests.map(request => f.controller.submit(request)));
   const receiptPath = join(f.config.paths.status, "request-receipts.json");
   for (let tick = 0; tick < 3 && (await readdir(f.config.paths.requests)).length; tick++) await f.controller.tick();
   assert.equal((await readdir(f.config.paths.requests)).length, 0);
   const original = Object.keys((await json(receiptPath)).receipts);
   assert.equal(original.length, 256);
+  assert.equal(original[0], watch.jobId);
   const newest = f.request("check");
   await f.controller.submit(newest);
   for (let tick = 0; tick < 3 && (await readdir(f.config.paths.requests)).length; tick++) await f.controller.tick();
   assert.equal((await readdir(f.config.paths.requests)).length, 0);
   assert.deepEqual(Object.keys((await json(receiptPath)).receipts), [...original.slice(1), newest.jobId]);
   const state = await json(join(f.config.paths.journal, "state.json"));
-  assert.equal(state.consumed[original[0]], true);
+  assert.equal(state.consumed[watch.jobId], true);
+  const authPath = join(f.config.paths.status, "status-auth.json");
+  const originalGrants = (await json(authPath))[jobId];
+  assert.equal(originalGrants[0].hash, watch.statusTokenHash);
+  await f.controller.submit({ ...watch, statusTokenHash: "d".repeat(64) });
+  await f.controller.tick();
+  assert.deepEqual(await readdir(f.config.paths.requests), []);
+  assert.deepEqual((await json(authPath))[jobId], originalGrants);
 });

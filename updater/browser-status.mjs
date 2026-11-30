@@ -33,12 +33,14 @@ const MESSAGES = new Set([
 
 /** @typedef {{jobId: string, token: string, requestedAt: number, observed: boolean, command?: "install" | "watch"}} StatusCapability */
 /** @typedef {{command:"install", jobId:string, targetVersion:string} | {command:"watch", jobId:string, targetJobId:string}} TrackedRequest */
-/** @typedef {{request: TrackedRequest, capability: StatusCapability}} UpdateSubmission */
+/** @typedef {{request: TrackedRequest, capability: StatusCapability, delivery?: "queued" | "processed"}} UpdateSubmission */
 /** @typedef {import("../app/lib/updates").UpdateJob} UpdateJob */
 /** @typedef {{state: "waiting" | "denied" | "unavailable"} | {state: "job", job: UpdateJob}} Progress */
 
 export const progressMessages = {
   unconfirmed: "The update request result is unknown.",
+  queued: "Request queued. Waiting for the updater to publish progress.",
+  processed: "Request processed. Waiting for the updater to publish progress.",
   waiting: "Waiting for the updater to publish progress.",
   denied: "Progress access expired or was revoked.",
   unavailable: "Progress is temporarily unavailable. Trying again.",
@@ -92,12 +94,13 @@ export function restoreUpdateSubmission() {
     const capability = statusCapability(value?.capability);
     if (!capability || typeof value.request?.jobId !== "string" || !UUID.test(value.request.jobId)) return null;
     const { jobId, command, targetVersion, targetJobId } = value.request;
+    const delivery = value.delivery === "queued" || value.delivery === "processed" ? value.delivery : undefined;
     if (command === "install" && command === capability.command && jobId === capability.jobId
         && typeof targetVersion === "string" && VERSION.test(targetVersion)) {
-      return { request: { jobId, command, targetVersion }, capability };
+      return { request: { jobId, command, targetVersion }, capability, delivery };
     }
     if (command === "watch" && command === capability.command && jobId !== capability.jobId && targetJobId === capability.jobId) {
-      return { request: { jobId, command, targetJobId }, capability };
+      return { request: { jobId, command, targetJobId }, capability, delivery };
     }
   } catch { /* Storage can be disabled in the browser. */ }
   return null;
@@ -116,9 +119,9 @@ export function discardUpdateSubmission(submission) {
 }
 
 /** @param {UpdateSubmission} submission */
-export function acknowledgeUpdateSubmission(submission, observed = false) {
+export function promoteStatusCapability(submission) {
   if (restoreUpdateSubmission()?.capability.token !== submission.capability.token) return null;
-  const capability = { ...submission.capability, observed };
+  const capability = { ...submission.capability, observed: true };
   storeStatusCapability(capability);
   sessionStorage.removeItem(SUBMISSION_KEY);
   return capability;
@@ -207,10 +210,10 @@ if (typeof document !== "undefined") {
       if (progress.state === "job" && !observed) {
         observed = true;
         stopHeld?.();
-        try { acknowledgeUpdateSubmission(submission, true); } catch { /* This tab can still display the job. */ }
+        try { promoteStatusCapability(submission); } catch { /* This tab can still display the job. */ }
       }
       if (observed) show(progress);
-      else if (!held) show({ state: "unconfirmed" });
+      else if (!held) show({ state: submission.delivery ?? "unconfirmed" });
     });
     window.addEventListener("pagehide", () => { stopHeld?.(); stopCandidate?.(); }, { once: true });
   }

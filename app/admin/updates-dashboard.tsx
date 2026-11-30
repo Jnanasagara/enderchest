@@ -67,7 +67,7 @@ function UpdateProgress({ job, progress, timeZone }: { job: UpdateJob | null; pr
 }
 
 export default function UpdatesDashboard({ refreshSignal }: { refreshSignal: number }) {
-  const { snapshot, readError, actionError, actionNote, busy, submit, unconfirmed, retry,
+  const { snapshot, readError, actionError, actionNote, signInRequired, busy, submit, unconfirmed, delivery, retry,
     trackedJobId, trackedCommand, progress } = useUpdates(refreshSignal);
   const [confirmation, setConfirmation] = useState<string | null>(null);
   const ready = !readError && snapshot?.availability === "ready";
@@ -76,18 +76,25 @@ export default function UpdatesDashboard({ refreshSignal }: { refreshSignal: num
   const automatic = snapshot?.automaticRelease;
   const timeZone = snapshot?.timeZone ?? "UTC";
   const active = snapshot?.activeJob ?? null;
+  const candidateJobId = unconfirmed?.command === "install" ? unconfirmed.jobId : unconfirmed?.targetJobId;
+  const candidateFinished = snapshot?.history.find(job => job.id === candidateJobId);
+  const watchTarget = active ?? candidateFinished;
   const finished = active ? null : snapshot?.history.find(job => job.id === trackedJobId) ?? null;
   const trackedProgress = !active || trackedJobId === active.id ? progress : null;
   const shownProgress = finished && trackedProgress?.state === "waiting" ? null
     : trackedProgress ?? (!active && !finished && trackedJobId ? { state: "waiting" } as const : null);
   const shownJob = trackedProgress?.state === "job" ? trackedProgress.job : active ?? finished;
   const waitingForApproval = trackedCommand !== "watch" && shownProgress?.state === "waiting";
-  const canInstall = ready && snapshot.catalogStatus === "checked" && !!available && !active && !waitingForApproval && !unconfirmed;
+  const canInstall = ready && snapshot.catalogStatus === "checked" && !!available && !active && !waitingForApproval
+    && (!unconfirmed || unconfirmed.command === "watch" || !!candidateFinished);
   const canWatch = ready && active && !unconfirmed && (active.id !== trackedJobId || progress?.state === "denied");
+  const canRecoverWatch = ready && unconfirmed && watchTarget?.id === candidateJobId && (delivery || candidateFinished);
 
   return <div className="host-dashboard updates-dashboard">
     {readError && <div className="alert error update-feedback" role="alert">{readError}</div>}
-    {actionError && <div className="alert error update-feedback" role="alert">{actionError}</div>}
+    {actionError && <div className="alert error update-feedback" role="alert">
+      <span>{actionError}</span>{signInRequired && <a href="/login">Sign in to retry</a>}
+    </div>}
     {actionNote && <p className="update-feedback" role="status">{actionNote}</p>}
 
     <section className="host-section" aria-labelledby="updates-release">
@@ -141,10 +148,18 @@ export default function UpdatesDashboard({ refreshSignal }: { refreshSignal: num
       </div>
       <UpdateProgress job={shownJob} progress={shownProgress} timeZone={timeZone} />
       {unconfirmed && <div className="update-release-action">
-        <p role="status">{busy ? "Confirming the update request…" : progressMessages.unconfirmed}</p>
-        <button className="secondary-button" disabled={busy || !snapshot || !!readError} onClick={retry}>
-          {unconfirmed.command === "install" ? `Retry v${unconfirmed.targetVersion} approval` : "Retry progress request"}
-        </button>
+        <p role="status">{busy ? "Confirming the update request…"
+          : candidateFinished ? "The update ended. Progress access is still unconfirmed."
+            : progressMessages[delivery ?? "unconfirmed"]}</p>
+        <div className="update-actions">
+          <button className="secondary-button" disabled={busy || !snapshot || !!readError} onClick={retry}>
+            {unconfirmed.command === "install" ? `Retry v${unconfirmed.targetVersion} approval` : "Retry progress request"}
+          </button>
+          {canRecoverWatch && watchTarget && <button className="secondary-button" disabled={busy}
+            onClick={() => void submit({ command: "watch", targetJobId: watchTarget.id })}>
+            Request new progress access for v{watchTarget.targetVersion}
+          </button>}
+        </div>
       </div>}
     </section>
 

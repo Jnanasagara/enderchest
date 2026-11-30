@@ -182,7 +182,7 @@ function capabilityHash(authorization: string | null): string | null {
   return createHash("sha256").update(token).digest("hex");
 }
 
-type QueueOutcome = "request-rejected" | "request-processed" | "request-status-unknown";
+type QueueOutcome = "request-rejected" | "request-identity-conflict" | "request-processed" | "request-status-unknown";
 type QueueResponse = { status: 202; jobId: string } | { status: 400 | 409 | 503; error: string; code?: QueueOutcome };
 
 function conflict(error: string, code: QueueOutcome = "request-rejected"): QueueResponse {
@@ -193,15 +193,42 @@ function uncertainRequest(): QueueResponse {
   return conflict("Could not confirm the existing update request.", "request-status-unknown");
 }
 
+function identityConflict(): QueueResponse {
+  return conflict("This update request ID is already in use.", "request-identity-conflict");
+}
+
+function unavailableRequest(message: string): QueueResponse {
+  return { status: 503, error: message, code: "request-rejected" };
+}
+
+async function receiptEvidence(installationId: string, jobId: string, fingerprint: string): Promise<QueueResponse | null> {
+  try {
+    const recorded = await readRequestReceipt(STATUS_ROOT, installationId, jobId);
+    if (recorded === fingerprint) return conflict("This update request ID has already been processed.", "request-processed");
+    return recorded === null ? null : identityConflict();
+  } catch {
+    return uncertainRequest();
+  }
+}
+
 async function requestEvidence(installationId: string, jobId: string, fingerprint: string): Promise<QueueResponse | null> {
+  const recorded = () => receiptEvidence(installationId, jobId, fingerprint);
+  const initialReceipt = await recorded();
+  if (initialReceipt) return initialReceipt;
+
   let unreadable = false;
+  let queued: QueueResponse | null = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const existing = await readRequest(REQUESTS_ROOT, jobId + ".json");
-      if (requestFingerprint(existing) !== fingerprint) return conflict("This update request ID is already in use.");
-      // Another submitter may have linked the record but not yet synced it.
-      await syncDirectory(REQUESTS_ROOT);
-      return { status: 202, jobId };
+      if (requestFingerprint(existing) === fingerprint) {
+        // Another submitter may have linked the record but not yet synced it.
+        await syncDirectory(REQUESTS_ROOT);
+        queued = { status: 202, jobId };
+      } else {
+        queued = conflict("This update request ID is already in use.");
+      }
+      break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
       unreadable = true;
@@ -209,15 +236,9 @@ async function requestEvidence(installationId: string, jobId: string, fingerprin
       await delay(10);
     }
   }
-  try {
-    // The worker publishes its durable receipt before unlinking the queue record.
-    const recorded = await readRequestReceipt(STATUS_ROOT, installationId, jobId);
-    if (recorded === fingerprint) return conflict("This update request ID has already been processed.", "request-processed");
-    if (recorded !== null) return conflict("This update request ID is already in use.");
-  } catch {
-    return uncertainRequest();
-  }
-  return unreadable ? uncertainRequest() : null;
+  // The worker may have consumed and unlinked the earlier identity while
+  // the app was looking up its queue record. The durable receipt wins.
+  return await recorded() ?? queued ?? (unreadable ? uncertainRequest() : null);
 }
 
 export async function requestUpdate(body: unknown, authorization: string | null, actorUserId: string): Promise<QueueResponse> {
@@ -230,8 +251,10 @@ export async function requestUpdate(body: unknown, authorization: string | null,
     ...(statusTokenHash && { statusTokenHash }) };
   const fingerprint = requestFingerprint(request);
   const installationId = env.ENDER_UPDATE_INSTALLATION_ID;
-  const evidence = () => typeof installationId === "string" && isUuid(installationId)
-    ? requestEvidence(installationId, action.jobId, fingerprint) : Promise.resolve(null);
+  if (!installationId || !isUuid(installationId)) {
+    return unavailableRequest(installationId ? UNAVAILABLE_MESSAGE : BOOTSTRAP_MESSAGE);
+  }
+  const evidence = () => requestEvidence(installationId, action.jobId, fingerprint);
   const existing = await evidence();
   if (existing) return existing;
 
@@ -243,7 +266,7 @@ export async function requestUpdate(body: unknown, authorization: string | null,
       && processed.targetVersion === action.targetVersion ? uncertainRequest() : conflict("This update request ID is already in use."));
   }
   if (snapshot.availability !== "ready") {
-    return await evidence() ?? { status: 503, error: snapshot.message ?? UNAVAILABLE_MESSAGE, code: "request-rejected" };
+    return await evidence() ?? unavailableRequest(snapshot.message ?? UNAVAILABLE_MESSAGE);
   }
   if (action.command === "install") {
     if (activeJob) return await evidence() ?? conflict("An update is already in progress.");
@@ -255,6 +278,8 @@ export async function requestUpdate(body: unknown, authorization: string | null,
     return await evidence() ?? conflict("That update job is no longer available.");
   }
 
+  const beforePublish = await evidence();
+  if (beforePublish) return beforePublish;
   try {
     await enqueueRequest(REQUESTS_ROOT, request);
   } catch (cause) {
@@ -264,5 +289,5 @@ export async function requestUpdate(body: unknown, authorization: string | null,
     return { status: 503, error: UNAVAILABLE_MESSAGE,
       ...(cause instanceof UnpublishedUpdateRequest && { code: "request-rejected" as const }) };
   }
-  return { status: 202, jobId: action.jobId };
+  return await receiptEvidence(installationId, action.jobId, fingerprint) ?? { status: 202, jobId: action.jobId };
 }

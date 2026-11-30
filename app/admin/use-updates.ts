@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, ApiError } from "@/app/lib/client-api";
 import type { UpdatesSnapshot } from "@/app/lib/updates";
 import {
-  acknowledgeUpdateSubmission, discardUpdateSubmission, newStatusCapability, newUpdateId,
+  discardUpdateSubmission, newStatusCapability, newUpdateId, promoteStatusCapability,
   restoreStatusCapability, restoreUpdateSubmission, storeUpdateSubmission, trackUpdateProgress,
 } from "@/updater/browser-status.mjs";
 import type { Progress, StatusCapability, UpdateSubmission } from "@/updater/browser-status.mjs";
@@ -16,6 +16,7 @@ export function useUpdates(refreshSignal: number) {
   const [snapshot, setSnapshot] = useState<UpdatesSnapshot | null>(null);
   const [readError, setReadError] = useState("");
   const [actionError, setActionError] = useState("");
+  const [signInRequired, setSignInRequired] = useState(false);
   const [actionNote, setActionNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -40,13 +41,13 @@ export function useUpdates(refreshSignal: number) {
     });
   }, [capability]);
 
-  const acknowledge = useCallback((submission: UpdateSubmission, confirmedProgress?: Progress) => {
+  const promote = useCallback((submission: UpdateSubmission, confirmedProgress: Progress) => {
     try {
-      const accepted = acknowledgeUpdateSubmission(submission, confirmedProgress?.state === "job");
+      const accepted = promoteStatusCapability(submission);
       if (!accepted) return;
       setCapability(accepted);
-      setProgressJobId(confirmedProgress ? accepted.jobId : null);
-      setProgress(confirmedProgress ?? null);
+      setProgressJobId(accepted.jobId);
+      setProgress(confirmedProgress);
       setUnconfirmed(null);
     } catch {
       setActionError("Could not save the confirmed request in this tab.");
@@ -56,9 +57,9 @@ export function useUpdates(refreshSignal: number) {
   useEffect(() => {
     if (!unconfirmed) return;
     return trackUpdateProgress(unconfirmed.capability, result => {
-      if (result.state === "job") acknowledge(unconfirmed, result);
+      if (result.state === "job") promote(unconfirmed, result);
     });
-  }, [acknowledge, unconfirmed]);
+  }, [promote, unconfirmed]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -89,10 +90,19 @@ export function useUpdates(refreshSignal: number) {
     };
   }, [refreshSignal, revision]);
 
+  function recordDelivery(submission: UpdateSubmission, delivery: NonNullable<UpdateSubmission["delivery"]>) {
+    const stored = restoreUpdateSubmission();
+    if (!stored || stored.capability.token !== submission.capability.token || stored.delivery === "processed") return;
+    const updated = { ...stored, delivery };
+    try { storeUpdateSubmission(updated); } catch { /* Keep watching the persisted capability. */ }
+    setUnconfirmed(updated);
+  }
+
   async function submit(action: Action, retry?: UpdateSubmission) {
-    if (busy || (unconfirmed && action.command !== "check" && !retry)) return;
+    if (busy) return;
     setBusy(true);
     setActionError("");
+    setSignInRequired(false);
     setActionNote("");
     let submission = retry;
     try {
@@ -112,19 +122,24 @@ export function useUpdates(refreshSignal: number) {
         signal: AbortSignal.timeout(8000),
       });
       if (result.jobId !== jobId) throw new Error("Unconfirmed request acknowledgment");
-      if (submission) acknowledge(submission);
+      if (submission) recordDelivery(submission, "queued");
       else setActionNote("Update check requested.");
     } catch (error) {
-      if (error instanceof ApiError && (error.status < 500 || error.code === "request-rejected")) {
+      if (error instanceof ApiError) {
         if (submission && error.code === "request-processed") {
-          acknowledge(submission);
+          recordDelivery(submission, "processed");
           setActionNote(error.message);
         } else if (error.code !== "request-status-unknown" || !submission) {
-          if (submission) {
+          // Retry-local validation/auth failures cannot disprove an earlier
+          // request. Only a contradictory durable identity can do so.
+          const definitive = error.code === "request-identity-conflict"
+            || (!retry && (error.status < 500 || error.code === "request-rejected"));
+          if (submission && definitive) {
             try { discardUpdateSubmission(submission); } catch { /* Keep the held grant. */ }
             setUnconfirmed(null);
           }
           setActionError(error.message);
+          setSignInRequired((error.status === 401 || error.status === 403) && !definitive);
         }
       } else if (!submission) {
         setActionError("The request result is unknown. Update status will refresh automatically.");
@@ -136,7 +151,8 @@ export function useUpdates(refreshSignal: number) {
   }
 
   return {
-    snapshot, readError, actionError, actionNote, busy, submit, unconfirmed: unconfirmed?.request ?? null,
+    snapshot, readError, actionError, actionNote, signInRequired, busy, submit,
+    unconfirmed: unconfirmed?.request ?? null, delivery: unconfirmed?.delivery,
     retry: () => { if (unconfirmed) void submit(unconfirmed.request, unconfirmed); },
     trackedJobId: capability?.jobId ?? null,
     trackedCommand: capability?.command,
