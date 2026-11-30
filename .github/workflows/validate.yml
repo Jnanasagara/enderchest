@@ -1,0 +1,27 @@
+name: Validate EnderChest
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run test:unit
+      - run: npm run test:setup
+      - run: npm run test:operations
+      - run: npm run test:updater
+      - run: npx tsc --noEmit
+      - run: npm run lint
+      - run: npm run build
+      - name: Package source without touching historical downloads
+        run: node scripts/build-release.mjs --output "$RUNNER_TEMP/enderchest-release"

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 test("site download links use the corrected release and old links redirect", () => {
-  const version = JSON.parse(readFileSync("package.json", "utf8")).version;
+  const version = "0.1.5"; // Published downloads remain historical until an explicit release promotion.
   assert.notEqual(version, "0.1.4", "Corrected release needs a distinct version");
   for (const file of ["site/index.html", "site/guide.html"]) {
     const html = readFileSync(file, "utf8");

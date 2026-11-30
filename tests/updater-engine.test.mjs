@@ -475,47 +475,39 @@ test("unstarted or interrupted online effects can be abandoned while the app and
   assert.ok(!calls.some(({ path }) => /\/stop$/.test(path)));
 });
 
-test("image capacity is measured on every registered daemon filesystem, including a separate content store", async t => {
-  const { containerFingerprint } = await import("../updater/engine-registration.mjs");
+test("image capacity is measured on independent primary and nested probes above the full budget floor", async t => {
+  const fs = (await import("node:fs")).default;
+  const { syncBuiltinESMExports } = await import("node:module");
+  const { mkdir } = await import("node:fs/promises");
+  const { join } = await import("node:path");
   const { engineFixture } = await import("./fixtures/updater-test-engine.mjs");
-  const { statfs } = await import("node:fs/promises");
-  const { adapter, config, controls, calls, services, release, job } = await engineFixture(t);
-  const contentPath = "/dev";
-  const root = await statfs("/", { bigint: true });
-  const small = await statfs(contentPath + "/shm", { bigint: true }).catch(error => {
-    if (["ENOENT", "ENOSYS", "ENOTDIR"].includes(error.code)) return null;
-    throw error;
-  });
-  if (!small) {
-    t.skip("Requires the Linux shared-memory fixture filesystem");
-    return;
-  }
-  const rootBytes = root.bavail * root.bsize;
-  const contentBytes = small.bavail * small.bsize;
-  if (rootBytes <= contentBytes + 128n * 1024n ** 2n) {
-    t.skip("Requires a fixture filesystem with materially less free space than the test runner root");
-    return;
-  }
-  // The old app's test image yields a pull estimate between these distinct
-  // capacities without depending on the host's tmpfs size.
-  controls.previousImageSize = Number((rootBytes + contentBytes) / 4n);
-  const contentSource = "/daemon/containerd";
-  config.engine.imageStore = {
-    backend: "containerd", dockerRootDir: "/daemon/docker", attestation: "external-config",
-    filesystems: [
-      ...config.engine.imageStore.filesystems,
-      { source: contentSource, target: contentPath, directories: ["shm"] },
-    ],
+  const { adapter, config, controls, calls, release, job } = await engineFixture(t);
+  const primary = config.engine.imageStore.filesystems[0].target;
+  const nested = join(primary, "containers", "nested");
+  await mkdir(nested);
+  config.engine.imageStore.filesystems[0].directories = ["containers/nested"];
+  const original = fs.promises.statfs;
+  const measured = await original(primary, { bigint: true });
+  const budget = 1024n ** 3n + 64n * 1024n ** 2n;
+  const seen = [];
+  let low = true;
+  // Control only statfs capacities, retaining real path/type/symlink checks.
+  // Every other capacity has a known passing value, independent of host free space.
+  fs.promises.statfs = async path => {
+    seen.push(path);
+    const free = path === nested && low ? budget - 4096n : budget * 8n;
+    return { ...measured, bsize: 4096n, bavail: free / 4096n };
   };
-  controls.driver = "overlayfs";
-  controls.containerd = true;
-  const worker = services.get("worker");
-  worker.Mounts.push({ Type: "bind", Source: contentSource, Destination: contentPath, RW: false });
-  worker.HostConfig.Mounts.push({ Type: "bind", Source: contentSource, Target: contentPath, ReadOnly: true });
-  config.engine.services.worker.fingerprint = containerFingerprint(worker);
+  syncBuiltinESMExports();
+  t.after(() => { fs.promises.statfs = original; syncBuiltinESMExports(); });
+  controls.previousImageSize = 1; // exercise the 1 GiB floor plus 64 MiB reserve
   await assert.rejects(adapter().preflight(job, release), /image.*space/i);
+  assert.ok(seen.includes(primary));
+  assert.ok(seen.includes(nested));
   assert.ok(!calls.some(({ path }) => path === "/images/create" || path.endsWith("/stop")));
-  config.engine.imageStore.filesystems[1].directories = ["missing-containerd-fixture"];
+  low = false;
+  await adapter().preflight(job, release); // only restoring nested capacity makes it pass
+  config.engine.imageStore.filesystems[0].directories = ["missing-containerd-fixture"];
   await assert.rejects(adapter().preflight(job, release), /image.*structure/i);
 });
 

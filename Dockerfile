@@ -22,6 +22,9 @@ RUN npm run build
 
 FROM node:22-bookworm AS runner
 
+ARG RELEASE_VERSION
+LABEL org.opencontainers.image.version=$RELEASE_VERSION
+
 WORKDIR /app
 
 # Set production environment

@@ -16,3 +16,14 @@ npm-debug.log*
 
 docker/.managed
 docker/.bootstrap-layout.json
+
+.release-work
+**/*.pem
+**/*.key
+**/journal
+**/requests
+**/status
+**/controller.json
+**/gateway-secret
+
+**/*.env

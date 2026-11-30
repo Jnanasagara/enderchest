@@ -28,9 +28,9 @@ test("release archives exclude arbitrary object storage and backup generations w
       await writeFile(path.join(root, directory, "private-sentinel.bin"), "private user bytes");
     }
     await writeFile(path.join(root, "public/ordinary.txt"), "public source");
-    const built = spawnSync(process.execPath, [path.join(root, "scripts/build-release.mjs")], { encoding: "utf8" });
+    const built = spawnSync(process.execPath, [path.join(root, "scripts/build-release.mjs"), "--output", path.join(root, "release-output")], { encoding: "utf8" });
     assert.equal(built.status, 0, built.stdout + built.stderr);
-    const archive = path.join(root, "site/downloads/EnderChest-0.0.0-test.tar.gz");
+    const archive = path.join(root, "release-output/EnderChest-0.0.0-test.tar.gz");
     const listed = spawnSync("tar", ["-tzf", archive], { encoding: "utf8" });
     assert.equal(listed.status, 0, listed.stderr);
     assert.doesNotMatch(listed.stdout, /private-sentinel|\/objects\/|enderchest-20261115T010203Z/);

@@ -200,6 +200,14 @@ export function verifyCatalog(payloadBytes, signatureEnvelope, trustedKeys, { no
   const bytes = new Uint8Array(view);
   verifySignature(bytes, signatureEnvelope, trustedKeys);
 
+  return parseCatalog(bytes, { now: checkedAt, observedReleases });
+}
+
+/** Validate unsigned local build input; downloaded feeds must use verifyCatalog. */
+export function parseCatalog(bytes, { now, observedReleases = {} }) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_CATALOG_BYTES) throw new Error("Release catalog exceeds byte limit");
+  validateObservedReleases(observedReleases);
+  const checkedAt = clockMilliseconds(now);
   let catalog;
   try {
     catalog = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));

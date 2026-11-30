@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,7 +35,7 @@ const multiplex = output => {
   return Buffer.concat([header, bytes]);
 };
 
-export async function engineFixture(t, { migrations = [legacy, delta], failMigration = false, namedVolumeRole } = {}) {
+export async function engineFixture(t, { migrations = [legacy, delta], failMigration = false, namedVolumeRole, targetVersion = "0.1.6" } = {}) {
   const root = await mkdtemp(join(tmpdir(), "ender-worker-engine-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const paths = {};
@@ -45,6 +45,7 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
   }
   await mkdir(join(paths.imagefs, "containers"));
   await writeFile(join(paths.objects, ".enderchest-storage-id"), "c".repeat(32) + "\n");
+  await writeFile(join(paths.objects, "a.bin"), "photo");
   const gatewaySecret = join(paths.private, "gateway-secret");
   const privateConfig = join(paths.private, "enderchest.env");
   await Promise.all([writeFile(gatewaySecret, "e".repeat(64) + "\n"), writeFile(privateConfig, "fixture=config")]);
@@ -152,7 +153,7 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
       backup: { root: paths.backups, storageRoot: paths.objects, storageId: "c".repeat(32), configuration: [{ name: "enderchest.env", path: privateConfig }] },
     },
   };
-  const release = { version: "0.1.6", image: target, platforms: ["linux/amd64"], objectFormat: "garage-v1", migrations };
+  const release = { version: targetVersion, image: target, platforms: ["linux/amd64"], objectFormat: "garage-v1", migrations };
   const job = { id: jobId, previousVersion: "0.1.5", targetVersion: release.version };
   const controls = { maintenance: false, uncertain: false, activeRequests: 0, appHealthy: true, state: [{ ...legacy, sha256: null }],
     daemon: config.engine.dockerId, driver: "overlay2", size: "1000", freeDatabaseKiB: "1000000", failMigration, targetPin: true, migrationStart: 0 };
@@ -200,7 +201,7 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
       if (ref !== previous && (ref !== target || !pulled)) return json(res, {}, 404);
       return json(res, { Id: ref === previous ? previousId : targetId, Os: "linux", Architecture: "amd64",
         RepoDigests: ref === previous || controls.targetPin ? [ref] : [previous], Size: controls.previousImageSize ?? 1200000,
-        Config: { Labels: { "org.opencontainers.image.version": ref === previous ? "0.1.5" : "0.1.6" } },
+        Config: { Labels: { "org.opencontainers.image.version": ref === previous ? "0.1.5" : targetVersion } },
       });
     }
     if (path === "/containers/create") {
@@ -302,7 +303,7 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
     containers.set(manual.Id, manual);
     return manual;
   };
-  const adapter = (workerHostname = worker.Config.Hostname) => createEngine(config, { docker, workerHostname,
+  const adapter = (workerHostname = worker.Config.Hostname, overrides = {}) => createEngine(config, { docker, workerHostname,
     drainTimeout: 300, appHealthTimeout: 100,
     async fetcher(url, options) {
       if (url === "http://app:3000/api/db/health") {
@@ -324,10 +325,11 @@ export async function engineFixture(t, { migrations = [legacy, delta], failMigra
       return {
         bucket: "fixture",
         async *list() { yield { key: "a.bin", size: 5, etag: "fixture-etag" }; },
-        async get() { return { body: Readable.from(["photo"]) }; },
+        async get() { return { body: Readable.from([await readFile(join(paths.objects, "a.bin"))]) }; },
         close() {},
       };
     },
+    ...overrides,
   });
   return { adapter, root: paths, config, release, job, calls, controls, services, look, previous, target, activateManual, volumes };
 }

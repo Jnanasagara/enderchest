@@ -1,6 +1,6 @@
 {
   "name": "enderchest",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -13,6 +13,7 @@
     "test:unit": "node --import tsx --test tests/parse-upload.test.mjs tests/file-response.test.mjs tests/password.test.mjs tests/cleanup-config.test.mjs tests/drive-state.test.mjs tests/public-url.test.mjs tests/public-link.test.mjs tests/publish-config.test.mjs tests/request.test.mjs tests/host-status.test.mjs tests/storage-input.test.mjs tests/empty-storage.test.mjs tests/account-ui.test.mjs tests/api-validation.test.mjs tests/search-ui.test.mjs",
     "test:security": "node --test tests/security-api.test.mjs",
     "test:setup": "node --test tests/setup-wizard.test.mjs tests/setup-wizard-web.test.mjs tests/setup-storage-mount.test.mjs",
+    "test:updater": "node --import tsx --test --test-isolation=none tests/updater-*.test.mjs",
     "test:operations": "node --test tests/operations-regressions.test.mjs",
     "build:release": "node scripts/build-release.mjs",
     "test:database": "node --import tsx --test tests/storage-regressions.test.mjs tests/account-regressions.test.mjs tests/auth-regressions.test.mjs tests/search-pagination.test.mjs"
