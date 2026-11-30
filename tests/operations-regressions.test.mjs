@@ -208,3 +208,23 @@ exit 0
     assert.match(run.stdout, /Complete backup:/);
   } finally { await removeFixture(root); }
 });
+
+test("managed shell launchers dispatch before legacy Docker builds or backup path creation", async () => {
+  const root=await fixture("managed-dispatch-");
+  try {
+    await mkdir(path.join(root,"docker/.managed"));
+    await writeFile(path.join(root,"docker/.managed/intent.json"),"{}");
+    await writeFile(path.join(root,"scripts/enable-updates.sh"),'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> managed-calls\n');
+    for (const [source,target,args,op] of [["setup.sh","setup.sh",[],"start"],["setup.sh","setup.sh",["--check-only"],"check"],
+      ["publish.sh","publish.sh",[],"publish"],["scripts/health-check.sh","scripts/health-check.sh",[],"health"],
+      ["scripts/backup-all.sh","scripts/backup-all.sh",[],"backup"]]) {
+      await copyFile(source,path.join(root,target));
+      const result=spawnSync("bash",[path.join(root,target),...args],{encoding:"utf8"});
+      assert.equal(result.status,0,result.stderr);
+      assert.equal((await readFile(path.join(root,"managed-calls"),"utf8")).trim().split("\n").at(-1),op);
+    }
+    const denied=spawnSync("bash",[path.join(root,"scripts/backup-all.sh"),"other-backup-root"],{encoding:"utf8"});
+    assert.notEqual(denied.status,0);
+    assert.match(denied.stderr,/registered|overrides/i);
+  } finally {await removeFixture(root);}
+});

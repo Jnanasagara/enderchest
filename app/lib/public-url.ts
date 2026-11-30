@@ -14,3 +14,13 @@ export function invitationUrl(origin: string, token: string): string {
   url.searchParams.set("invite", token);
   return url.toString();
 }
+
+export function managedLinkOrigin(publicOrigin: string | undefined, localOrigin: string | undefined): string | null {
+  const published = publicAppUrl(publicOrigin);
+  if (published) return published;
+  try {
+    const url = new URL(localOrigin ?? "");
+    return url.protocol === "http:" && url.hostname === "localhost" && url.port && url.pathname === "/"
+      && !url.username && !url.password && !url.search && !url.hash ? url.origin : null;
+  } catch { return null; }
+}

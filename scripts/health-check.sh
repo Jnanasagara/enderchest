@@ -2,6 +2,10 @@
 set -euo pipefail
 
 cd "$(dirname "$(readlink -f "$0")")/.."
+if [[ -e docker/.managed/intent.json || -e docker/.managed/in-progress ]]; then
+  [[ $# -eq 0 ]] || { printf 'Managed helpers use registered settings; legacy path/settings overrides are unavailable.\n' >&2; exit 1; }
+  exec bash scripts/enable-updates.sh health
+fi
 [[ -f docker/.env ]] || { printf 'Missing docker/.env. Run setup first.\n' >&2; exit 1; }
 compose=(docker compose --env-file docker/.env -f docker/docker-compose.yml)
 if grep -qx 'ENDER_SETUP_VERSION=1' docker/.env; then

@@ -71,3 +71,6 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
+
+/docker/.managed/
+/docker/.bootstrap-layout.json

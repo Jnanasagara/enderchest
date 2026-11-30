@@ -1,5 +1,9 @@
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if ((Test-Path -LiteralPath (Join-Path $root 'docker/.managed/intent.json')) -or (Test-Path -LiteralPath (Join-Path $root 'docker/.managed/in-progress'))) {
+  & (Join-Path $PSScriptRoot 'enable-updates.ps1') -Operation 'publish'
+  return
+}
 $previous = Get-Location
 
 try {

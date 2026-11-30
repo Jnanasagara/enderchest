@@ -20,7 +20,7 @@ function allowed(source) {
   if ((base === "objects" || /^enderchest-\d{8}T\d{6}Z$/.test(base)) && lstatSync(source).isDirectory()) return false;
   if (base.startsWith(".env") || base === ".setup-storage-path" || base.endsWith(".pending")) return false;
   if (relative.startsWith("scripts/generate-site-art")) return false;
-  if (base === "node_modules" || base === ".next" || base === "backups") return false;
+  if (base === "node_modules" || base === ".next" || base === "backups" || base === ".managed" || base === ".bootstrap-layout.json") return false;
   return true;
 }
 

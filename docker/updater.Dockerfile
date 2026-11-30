@@ -14,6 +14,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY updater/ ./updater/
+COPY scripts/bootstrap-*.mjs scripts/managed-operations.mjs ./scripts/
+COPY docker/compose.managed.yml docker/Caddyfile ./docker/
 
 ENV NODE_ENV=production
 HEALTHCHECK --interval=30s --timeout=10s --start-period=90s CMD ["node", "updater/main.mjs", "healthcheck"]

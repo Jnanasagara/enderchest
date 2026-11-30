@@ -13,3 +13,6 @@ enderchest-data
 docker/.env*
 docker/.setup-storage-path*
 npm-debug.log*
+
+docker/.managed
+docker/.bootstrap-layout.json

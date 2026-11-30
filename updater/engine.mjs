@@ -590,16 +590,24 @@ export function createEngine(config, {
     await quiesce(evidence);
   }
 
+  async function projectBackup(result) {
+    await atomicWriteJson(join(config.paths.status, "backup-complete.json"), {
+      installationId, jobId: result.id, completedAt: new Date().toISOString(),
+    }, 0o644);
+    return result;
+  }
+
   async function backupRegistered(evidence, ctx) {
     const old = await assertQuiescent(evidence);
     const { db, env } = await appSettings(ctx, old.app);
     return withStore(env, async store => {
       const budget = await capacity(ctx, db, store);
-      return createVerifiedBackup({
+      const result = await createVerifiedBackup({
         ...backupOptions(evidence), configuration: engine.backup.configuration, store,
         assertQuiescent: () => assertQuiescent(evidence),
         dump: path => dumpDatabase(docker, ctx.postgres, db, path, budget),
       });
+      return projectBackup(result);
     });
   }
 
@@ -639,7 +647,7 @@ export function createEngine(config, {
     await publishNotice(true);
     try {
       await quiesce(evidence);
-      try { return await verifyBackup(engine.backup.root, backupOptions(evidence)); }
+      try { return await projectBackup(await verifyBackup(engine.backup.root, backupOptions(evidence))); }
       catch (error) { if (error.code !== "ENOENT") throw error; }
       return await backupRegistered(evidence, ctx);
     } finally {
@@ -870,7 +878,7 @@ export function createEngine(config, {
       }
       if (step === "backup") {
         await assertQuiescent(evidence);
-        return completed(await verifyBackup(engine.backup.root, backupOptions(evidence)));
+        return completed(await projectBackup(await verifyBackup(engine.backup.root, backupOptions(evidence))));
       }
       if (step === "migrate") {
         const old = await assertQuiescent(evidence);

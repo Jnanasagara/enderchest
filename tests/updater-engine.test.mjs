@@ -563,3 +563,22 @@ for (const [role, source, mapping] of [
     assert.ok(!calls.some(({ path }) => path === "/images/create" || path === "/containers/create" || path.endsWith("/stop")));
   });
 }
+
+test("backup reconciliation republishes only verified completion metadata after an interrupted projection", async t => {
+  const {engineFixture}=await import("./fixtures/updater-test-engine.mjs");
+  const {readFile,rm}=await import("node:fs/promises");
+  const {join}=await import("node:path");
+  const {adapter,controls,release,job,root}=await engineFixture(t);
+  const engine=adapter();
+  await engine.preflight(job,release);await engine.pull(job,release);
+  controls.maintenance=true;await engine.drain(job);
+  job.backup=await engine.backup(job);
+  const path=join(root.status,"backup-complete.json");
+  await rm(path);
+  const result=await engine.reconcile({...job,phase:"backup",inFlight:"backup",maintenance:true});
+  assert.equal(result.action,"completed");
+  const marker=JSON.parse(await readFile(path,"utf8"));
+  assert.deepEqual(Object.keys(marker).sort(),["completedAt","installationId","jobId"]);
+  assert.equal(marker.jobId,job.id);
+  assert.ok(Number.isFinite(Date.parse(marker.completedAt)));
+});
