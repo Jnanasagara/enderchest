@@ -114,8 +114,11 @@ an explicit local recovery decision. It never automatically overwrites live data
 ## Maintainer publication and signing
 
 `release.yml` runs **only by workflow_dispatch on main**, in the
-`enderchest-release` environment. Configure required reviewers, prevent self
-review, restrict deployment to main, and protect the workflow/source branch.
+`enderchest-release` environment. Configure required reviewers, restrict deployment
+to main, disable administrator bypass, and protect the workflow/source branch.
+For a solo maintainer, select the owner as reviewer and allow self-review so each
+dispatch still waits for explicit owner approval. Teams can prevent self-review
+when a separate reviewer is available.
 GitHub environment protection is an owner configuration prerequisite, not something
 YAML can create. Ordinary commits and validation runs cannot publish a catalog or
 upgrade a host. No release workflow has been executed for this prepared version.
@@ -196,7 +199,7 @@ owner's acceptance record. A later, separate main-branch dispatch with
 `tested_manifest_sha256` is an explicit attestation that those exact published
 bytes passed acceptance. The protected environment reviewer reviews that record
 and those inputs before approving this second dispatch. Configure required
-reviewers, prevent self-review and restrict main/publication permissions; YAML
+reviewers using the solo/team policy above and restrict main/publication permissions; YAML
 cannot establish those account settings.
 
 Promotion skips all installation, tests, image builds/pushes, signing, archive

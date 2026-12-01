@@ -33,7 +33,7 @@ jobs:
   release:
     if: github.repository == 'jnanasagara/enderchest' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    # Owner must configure required reviewers, prevent self review, main-only deployment.
+    # Owner configures required approval, main-only deployment and no admin bypass.
     environment: enderchest-release
     permissions:
       contents: write
