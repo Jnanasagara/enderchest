@@ -28,9 +28,9 @@ test("release archives exclude arbitrary object storage and backup generations w
       await writeFile(path.join(root, directory, "private-sentinel.bin"), "private user bytes");
     }
     await writeFile(path.join(root, "public/ordinary.txt"), "public source");
-    const built = spawnSync(process.execPath, [path.join(root, "scripts/build-release.mjs")], { encoding: "utf8" });
+    const built = spawnSync(process.execPath, [path.join(root, "scripts/build-release.mjs"), "--output", path.join(root, "release-output")], { encoding: "utf8" });
     assert.equal(built.status, 0, built.stdout + built.stderr);
-    const archive = path.join(root, "site/downloads/EnderChest-0.0.0-test.tar.gz");
+    const archive = path.join(root, "release-output/EnderChest-0.0.0-test.tar.gz");
     const listed = spawnSync("tar", ["-tzf", archive], { encoding: "utf8" });
     assert.equal(listed.status, 0, listed.stderr);
     assert.doesNotMatch(listed.stdout, /private-sentinel|\/objects\/|enderchest-20261115T010203Z/);
@@ -207,4 +207,24 @@ exit 0
     assert.equal(run.status, 0, run.stdout + run.stderr);
     assert.match(run.stdout, /Complete backup:/);
   } finally { await removeFixture(root); }
+});
+
+test("managed shell launchers dispatch before legacy Docker builds or backup path creation", async () => {
+  const root=await fixture("managed-dispatch-");
+  try {
+    await mkdir(path.join(root,"docker/.managed"));
+    await writeFile(path.join(root,"docker/.managed/intent.json"),"{}");
+    await writeFile(path.join(root,"scripts/enable-updates.sh"),'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> managed-calls\n');
+    for (const [source,target,args,op] of [["setup.sh","setup.sh",[],"start"],["setup.sh","setup.sh",["--check-only"],"check"],
+      ["publish.sh","publish.sh",[],"publish"],["scripts/health-check.sh","scripts/health-check.sh",[],"health"],
+      ["scripts/backup-all.sh","scripts/backup-all.sh",[],"backup"]]) {
+      await copyFile(source,path.join(root,target));
+      const result=spawnSync("bash",[path.join(root,target),...args],{encoding:"utf8"});
+      assert.equal(result.status,0,result.stderr);
+      assert.equal((await readFile(path.join(root,"managed-calls"),"utf8")).trim().split("\n").at(-1),op);
+    }
+    const denied=spawnSync("bash",[path.join(root,"scripts/backup-all.sh"),"other-backup-root"],{encoding:"utf8"});
+    assert.notEqual(denied.status,0);
+    assert.match(denied.stderr,/registered|overrides/i);
+  } finally {await removeFixture(root);}
 });

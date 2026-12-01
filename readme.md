@@ -11,6 +11,14 @@ files are stored and who can use the server.
 
 [Download EnderChest](https://enderchest.space/#download) · [Installation guide](https://enderchest.space/guide.html) · [Operations guide](docs/operations.md) · [Release notes](docs/releases/0.1.5.md)
 
+Version **0.2.0 is prepared in source and unpublished**. Public downloads remain
+0.1.5. Signed dashboard updates require a reviewed initial local bootstrap; this
+checkout deliberately has no production keys or image digests. See the
+[dashboard update and recovery guide](docs/updating.md) and
+[prepared release notes](docs/releases/0.2.0.md). Managed updates affect every user
+of the same host, preserve SSD database/HDD object locations, and automatically
+install compatible releases after seven times 24 hours with a five-minute warning.
+
 ## What you can do
 
 - Upload files, browse folders, and rename, move, copy or download your files.

@@ -1,0 +1,10 @@
+{
+  "services": {
+    "postgres": {"restart":"unless-stopped"},
+    "garage": {"restart":"unless-stopped"},
+    "app": {"restart":"unless-stopped","init":true,"command":["node","/app/node_modules/next/dist/bin/next","start"]},
+    "cleanup": {"restart":"unless-stopped","init":true,"command":["node","/app/scripts/cleanup.mjs"]},
+    "gateway": {"restart":"unless-stopped","user":"1000:1000","command":["node","updater/gateway.mjs"]},
+    "worker": {"restart":"unless-stopped","command":["node","updater/main.mjs"]}
+  }
+}

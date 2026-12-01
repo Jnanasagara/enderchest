@@ -5,6 +5,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if ((Test-Path -LiteralPath (Join-Path $root 'docker/.managed/intent.json')) -or (Test-Path -LiteralPath (Join-Path $root 'docker/.managed/in-progress'))) {
+  if ($PSBoundParameters.ContainsKey('Project')) {throw 'Managed recovery creates a fresh uniquely named isolated project; custom project overrides are unavailable.'}
+  $job=Split-Path -Path $BackupPath.TrimEnd('\','/') -Leaf
+  & (Join-Path $PSScriptRoot 'enable-updates.ps1') -Operation recovery -RecoveryJob $job
+  return
+}
 $backup = (Resolve-Path -LiteralPath $BackupPath).Path
 $previous = Get-Location
 $compose = @("compose", "-p", $Project, "--env-file", "docker/.env", "-f", "docker/compose.recovery.yml")

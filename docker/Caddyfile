@@ -1,8 +1,14 @@
 {$DOMAIN} {
   encode zstd gzip
-  reverse_proxy app:3000
+  reverse_proxy {$ENDER_BACKEND:app:3000}
 }
 
 {$S3_PUBLIC_DOMAIN} {
-  reverse_proxy garage:3900
+  @read method GET HEAD OPTIONS
+  handle @read {
+    reverse_proxy garage:3900
+  }
+  handle {
+    respond 405
+  }
 }

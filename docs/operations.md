@@ -65,7 +65,24 @@ and `backup-complete.json` with checksums. A failed backup has no completion
 marker. Keep several generations off the host, and test restores separately.
 The chosen storage folder and Docker volumes are live data, not backups.
 
-## Update an existing host
+## Dashboard updates and managed hosts
+
+0.2.0 is prepared but unpublished; the public downloads remain 0.1.5. Initial
+adoption requires authenticated, locally reviewed bootstrap tooling and proven
+selected-daemon storage bindings. Missing tooling leaves manual mode intact.
+See [updating.md](updating.md) for signing trust, Linux/Windows enable commands,
+required seven-day policy, five-minute warning and recovery.
+
+Once enabled, an administrator can approve compatible updates early; after seven
+times 24 hours a compatible aged release installs automatically with the persisted
+five-minute warning. There is no indefinite postpone. It updates every user of
+the server and preserves the database and object disk locations (including SSD
+metadata and HDD files). Managed setup/start/backup operations dispatch to the
+registered worker and never rebuild stale source. Use the managed UUID backup and
+isolated recovery instructions in that guide. Do not use the source replacement
+procedure below on a managed host.
+
+## Update an existing source/manual host
 
 1. Record the current version and run a complete backup. Confirm its
    `backup-complete.json` exists and copy it off the host.

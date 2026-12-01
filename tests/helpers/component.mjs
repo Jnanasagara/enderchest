@@ -17,7 +17,8 @@ export function component(file, request, props = {}) {
   const jsx = { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }), Fragment: "fragment" };
   const stubs = { react, "react/jsx-runtime": jsx, "next/link": () => null, "next/navigation": { useRouter: () => router },
     "lucide-react": new Proxy({}, { get: () => () => null }), "@/app/lib/client-api": { api: request, formatBytes: String },
-    "@/app/lib/public-url": { invitationUrl: () => "" }, "@/app/ui/theme-toggle": () => null, "./host-dashboard": () => null };
+    "@/app/lib/public-url": { invitationUrl: () => "" }, "@/app/ui/theme-toggle": () => null,
+    "./host-dashboard": () => null, "./updates-dashboard": () => null };
   const exports = {};
   vm.runInNewContext(ts.transpileModule(readFileSync(file, "utf8"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true } }).outputText,
     { exports, require(name) { if (!(name in stubs)) throw new Error(name); return stubs[name]; }, setTimeout, clearTimeout, console });

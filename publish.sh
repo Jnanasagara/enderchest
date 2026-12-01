@@ -2,6 +2,10 @@
 set -euo pipefail
 
 cd "$(dirname "$(readlink -f "$0")")"
+if [[ -e docker/.managed/intent.json || -e docker/.managed/in-progress ]]; then
+  [[ $# -eq 0 ]] || { printf 'Managed helpers use registered settings; legacy path/settings overrides are unavailable.\n' >&2; exit 1; }
+  exec bash scripts/enable-updates.sh publish
+fi
 root="$PWD"
 [[ -f docker/.env ]] || { printf 'Set up EnderChest locally with bash setup.sh before publishing.\n' >&2; exit 1; }
 command -v docker >/dev/null || { printf 'Docker was not found. Install Docker Engine first: https://docs.docker.com/engine/install/\n' >&2; exit 1; }

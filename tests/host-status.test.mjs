@@ -31,3 +31,19 @@ test("only completed backups contribute to latest backup time", async () => {
     assert.equal((await hostStatus.readLatestBackup(join(root, "missing"))).status, "unavailable");
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test("managed host backup status reads only bounded installation-bound completion metadata", async () => {
+  const root=await mkdtemp(join(tmpdir(),"ender-managed-status-"));
+  const installationId="30000000-0000-4000-8000-000000000003";
+  try {
+    const marker=join(root,"backup-complete.json");
+    const record={installationId,jobId:"40000000-0000-4000-8000-000000000004",completedAt:"2026-11-30T00:00:00.000Z"};
+    await writeFile(marker,JSON.stringify(record));
+    assert.deepEqual(await hostStatus.readManagedBackup(root,installationId),{status:"found",lastCompletedAt:record.completedAt});
+    assert.equal((await hostStatus.readManagedBackup(root,"wrong")).status,"unavailable");
+    await writeFile(marker,JSON.stringify({...record,privatePath:"/private/backup"}));
+    assert.equal((await hostStatus.readManagedBackup(root,installationId)).status,"unavailable");
+    await rm(marker);
+    assert.equal((await hostStatus.readManagedBackup(root,installationId)).status,"unavailable");
+  } finally {await rm(root,{recursive:true,force:true});}
+});

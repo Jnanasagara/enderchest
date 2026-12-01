@@ -6,8 +6,11 @@ import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import path from "node:path";
 import { test } from "node:test";
+import { existsSync } from "node:fs";
 import { chromium } from "playwright-core";
 import { renderSetupEnv } from "../scripts/setup-wizard-core.mjs";
+
+const browserPath=[process.env.CHROME_PATH,chromium.executablePath(),"/opt/brave.com/brave/brave","/usr/bin/chromium","C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"].find(value=>value && existsSync(value));
 
 async function freePort() {
   const server = createServer();
@@ -40,7 +43,7 @@ test("web wizard creates a new setup and refuses to overwrite it", async () => {
     const token = form.match(/name="token" value="([a-f0-9]+)"/)?.[1];
     assert.ok(token);
     if (process.env.TEST_SETUP_SCREENSHOT === "1") {
-      const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH ?? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", headless: true });
+      const browser = await chromium.launch({ executablePath: browserPath, headless: true });
       try {
         for (const [name, width, height] of [["desktop", 1280, 800], ["mobile", 390, 844]]) {
           const page = await browser.newPage({ viewport: { width, height } });
@@ -55,7 +58,7 @@ test("web wizard creates a new setup and refuses to overwrite it", async () => {
     const headers = { origin: base, "content-type": "application/x-www-form-urlencoded" };
     assert.equal((await fetch(`${base}/create`, { method: "POST", headers: { ...headers, origin: "http://attacker.invalid" }, body })).status, 404);
     assert.equal((await fetch(`${base}/create`, { method: "POST", headers, body })).status, 400);
-    const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH ?? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", headless: true });
+    const browser = await chromium.launch({ executablePath: browserPath, headless: true });
     try {
       const page = await browser.newPage();
       await page.goto(base);
@@ -126,7 +129,7 @@ test("Linux web wizard saves settings from a browser form", async () => {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     assert.ok(ready, "Linux wizard did not start");
-    const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH ?? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", headless: true });
+    const browser = await chromium.launch({ executablePath: browserPath, headless: true });
     try {
       const page = await browser.newPage();
       await page.goto(base);

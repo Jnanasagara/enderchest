@@ -2,6 +2,12 @@
 set -euo pipefail
 
 cd "$(dirname "$(readlink -f "$0")")"
+if [[ -e docker/.managed/intent.json || -e docker/.managed/in-progress ]]; then
+  managed_operation=start
+  if [[ "${1:-}" == --check-only ]]; then managed_operation=check; fi
+  [[ $# -eq 0 || $# -eq 1 && "${1:-}" == --check-only ]] || { printf 'Managed setup uses the durable selection; legacy edit/adoption options are unavailable.\n' >&2; exit 1; }
+  exec bash scripts/enable-updates.sh "$managed_operation"
+fi
 root="$PWD"
 env_file=docker/.env
 pending_env=docker/.env.pending

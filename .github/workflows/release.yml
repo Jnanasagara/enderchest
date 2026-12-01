@@ -1,0 +1,194 @@
+name: Prepare or promote signed EnderChest release
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Prepare public candidate, or promote that exact accepted candidate
+        required: true
+        default: prepare
+        type: choice
+        options: [prepare, promote]
+      version:
+        description: Reviewed stable package version (initial 0.2.0)
+        required: true
+        type: string
+      upgrade_from:
+        description: Prepare only - oldest supported retained version (initial 0.1.5)
+        required: false
+        type: string
+      candidate_source_sha:
+        description: Promote only - full source commit tested with the published candidate
+        required: false
+        type: string
+      tested_manifest_sha256:
+        description: Promote only - SHA256SUMS.txt SHA-256 recorded after Linux/Desktop acceptance
+        required: false
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: enderchest-stable-publication
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'jnanasagara/enderchest' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Owner configures required approval, main-only deployment and no admin bypass.
+    environment: enderchest-release
+    permissions:
+      contents: write
+      packages: write
+    env:
+      OPERATION: ${{ inputs.operation }}
+      CANDIDATE_SOURCE_SHA: ${{ inputs.operation == 'prepare' && github.sha || inputs.candidate_source_sha }}
+      TESTED_MANIFEST_SHA256: ${{ inputs.tested_manifest_sha256 }}
+      IMAGE: ghcr.io/jnanasagara/enderchest
+      VERSION: ${{ inputs.version }}
+      UPGRADE_FROM: ${{ inputs.upgrade_from }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TRUSTED_KEYS: ${{ vars.ENDER_RELEASE_PUBLIC_KEYS }}
+      KEY_ID: ${{ vars.ENDER_RELEASE_KEY_ID }}
+      HISTORY_URL: ${{ vars.ENDER_HISTORY_CATALOG_URL }}
+      HISTORY_SIGNATURE_URL: ${{ vars.ENDER_HISTORY_SIGNATURE_URL }}
+      HISTORY_SHA256: ${{ vars.ENDER_HISTORY_SHA256 }}
+      CATALOG_URL: https://raw.githubusercontent.com/jnanasagara/enderchest/updates-stable/catalog.json
+      SIGNATURE_URL: https://raw.githubusercontent.com/jnanasagara/enderchest/updates-stable/catalog.sig.json
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - name: Validate reviewed public trust and current history
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { mkdir, readFile, writeFile } from 'node:fs/promises';
+          import { parseReleasePublicKey } from './updater/releases.mjs';
+          const e = process.env;
+          if (!/^\d+\.\d+\.\d+$/.test(e.VERSION)
+            || !e.KEY_ID || !/^[a-f0-9]{64}$/.test(e.HISTORY_SHA256)) throw Error('Missing or inconsistent reviewed release inputs');
+          for (const url of [e.HISTORY_URL,e.HISTORY_SIGNATURE_URL]) if (!url || new URL(url).protocol !== 'https:') throw Error('Immutable history HTTPS URLs required');
+          const keys = JSON.parse(e.TRUSTED_KEYS);
+          if (!Object.hasOwn(keys,e.KEY_ID)) throw Error('Signing public key missing');
+          Object.values(keys).forEach(parseReleasePublicKey);
+          await mkdir('.release-work');
+          await writeFile('.release-work/trusted-keys.json',JSON.stringify(keys));
+          JS
+          curl --fail --location --proto '=https' --proto-redir '=https' "$HISTORY_URL" -o .release-work/history.json
+          curl --fail --location --proto '=https' --proto-redir '=https' "$HISTORY_SIGNATURE_URL" -o .release-work/history.sig.json
+          printf '%s  %s\n' "$HISTORY_SHA256" .release-work/history.json | sha256sum --check
+          curl --fail --proto '=https' "$CATALOG_URL" -o .release-work/current-stable.json
+          cmp .release-work/history.json .release-work/current-stable.json
+          node --input-type=module <<'JS'
+          import { readFile } from 'node:fs/promises';
+          import { verifyCatalog } from './updater/releases.mjs';
+          import { execFileSync } from 'node:child_process';
+          import { writeFile } from 'node:fs/promises';
+          verifyCatalog(await readFile('.release-work/history.json'), JSON.parse(await readFile('.release-work/history.sig.json')), JSON.parse(process.env.TRUSTED_KEYS), {now:Date.now()});
+          const ref=JSON.parse(execFileSync('gh',['api','repos/jnanasagara/enderchest/git/ref/heads/updates-stable']));
+          const entry=JSON.parse(execFileSync('gh',['api',`repos/jnanasagara/enderchest/contents/catalog.json?ref=${ref.object.sha}`]));
+          if(!Buffer.from(entry.content,'base64').equals(await readFile('.release-work/history.json'))) throw Error('Feed branch history differs from reviewed pin');
+          await writeFile('.release-work/feed-ref.json',JSON.stringify(ref));
+          JS
+      - name: Refuse replacement and validate prepare-only signing inputs
+        if: inputs.operation == 'prepare'
+        env:
+          ENDER_RELEASE_PRIVATE_KEY: ${{ secrets.ENDER_RELEASE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { readFile } from 'node:fs/promises';
+          import { signUpdateArtifact } from './scripts/sign-update-catalog.mjs';
+          import { assertUnpublishedVersion } from './scripts/promote-update-release.mjs';
+          const e=process.env;
+          if (!/^\d+\.\d+\.\d+$/.test(e.UPGRADE_FROM) || JSON.parse(await readFile('package.json')).version!==e.VERSION
+            || JSON.parse(await readFile('package-lock.json')).version!==e.VERSION) throw Error('Prepare package version and upgrade range required');
+          signUpdateArtifact(await readFile('.release-work/history.json'), {keyId:e.KEY_ID,privateKey:e.ENDER_RELEASE_PRIVATE_KEY,trustedKeys:JSON.parse(e.TRUSTED_KEYS)});
+          await assertUnpublishedVersion(e.VERSION);
+          JS
+      - run: npm ci
+        if: inputs.operation == 'prepare'
+      - run: npm run test:unit && npm run test:updater
+        if: inputs.operation == 'prepare'
+      - run: npx tsc --noEmit && npm run lint
+        if: inputs.operation == 'prepare'
+      - uses: docker/setup-buildx-action@v4
+        if: inputs.operation == 'prepare'
+      - uses: docker/login-action@v4
+        if: inputs.operation == 'prepare'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build three immutable Linux amd64 images
+        if: inputs.operation == 'prepare'
+        run: |
+          set -euo pipefail
+          for role in app worker gateway; do
+            case "$role" in
+              app) recipe=Dockerfile ;;
+              worker) recipe=docker/updater.Dockerfile ;;
+              gateway) recipe=docker/updater-gateway.Dockerfile ;;
+            esac
+            docker buildx build --platform linux/amd64 --provenance=false --file "$recipe" \
+              --build-arg "RELEASE_VERSION=$VERSION" --label "org.opencontainers.image.version=$VERSION" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --tag "$IMAGE:$VERSION-$role" --metadata-file ".release-work/$role.json" --push .
+          done
+      - name: Require public images and verify baked version and migrations
+        if: inputs.operation == 'prepare'
+        run: |
+          set -euo pipefail
+          # Empty Docker credentials prove public retrieval, independent of CI's login.
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          node --input-type=module <<'JS'
+          import { readFile, writeFile } from 'node:fs/promises';
+          import { execFileSync } from 'node:child_process';
+          import { migrationInventory } from './scripts/apply-migrations.mjs';
+          const e=process.env, refs={};
+          for (const role of ['app','worker','gateway']) {
+            const digest=JSON.parse(await readFile(`.release-work/${role}.json`))['containerimage.digest'];
+            if (!/^sha256:[a-f0-9]{64}$/.test(digest)) throw Error('Missing image digest');
+            refs[role]=`${e.IMAGE}@${digest}`;
+            execFileSync('docker',['pull','--platform','linux/amd64',refs[role]],{stdio:'inherit'});
+            const image=JSON.parse(execFileSync('docker',['image','inspect',refs[role]]))[0];
+            if (image.Os!=='linux'||image.Architecture!=='amd64'||image.Config.Labels['org.opencontainers.image.version']!==e.VERSION) throw Error('Image identity mismatch');
+          }
+          if(new Set(Object.values(refs)).size!==3) throw Error('Three distinct image digests required');
+          const run=(...cmd)=>execFileSync('docker',['run','--rm','--network','none','--entrypoint','node',refs.app,...cmd],{encoding:'utf8'}).trim();
+          if(run('-p','require("/app/package.json").version')!==e.VERSION) throw Error('Baked package version mismatch');
+          const inventory=await migrationInventory();
+          if(JSON.stringify(JSON.parse(run('/app/scripts/apply-migrations.mjs','inventory')))!==JSON.stringify(inventory)) throw Error('Baked SQL inventory mismatch');
+          await writeFile('.release-work/input.json',JSON.stringify({version:e.VERSION,publishedAt:new Date().toISOString(),...refs,
+            minUpdaterVersion:'1.0.0',upgradeFrom:{min:e.UPGRADE_FROM,maxExclusive:e.VERSION},migrations:inventory,
+            notes:await readFile(`docs/releases/${e.VERSION}.md`,'utf8'),trustedKeys:JSON.parse(e.TRUSTED_KEYS),
+            source:{catalogUrl:e.CATALOG_URL,signatureUrl:e.SIGNATURE_URL}}));
+          JS
+      - name: Build complete catalog and bootstrap bundle
+        if: inputs.operation == 'prepare'
+        run: |
+          set -euo pipefail
+          node scripts/build-update-catalog.mjs .release-work/input.json .release-work/history.json .release-work/history.sig.json .release-work/trusted-keys.json .release-work/assets
+          node scripts/build-release.mjs --output .release-work/assets --bootstrap-assets .release-work/assets
+      - name: Sign exact catalog bytes and all release assets
+        if: inputs.operation == 'prepare'
+        env:
+          ENDER_RELEASE_PRIVATE_KEY: ${{ secrets.ENDER_RELEASE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/sign-update-catalog.mjs .release-work/assets/catalog.json .release-work/assets/catalog.sig.json .release-work/trusted-keys.json "$KEY_ID"
+          (cd .release-work/assets && sha256sum EnderChest-* bootstrap-release.json bootstrap-worker-image catalog.json catalog.sig.json > SHA256SUMS.txt)
+          node scripts/sign-update-catalog.mjs .release-work/assets/SHA256SUMS.txt .release-work/assets/SHA256SUMS.sig.json .release-work/trusted-keys.json "$KEY_ID" assets
+      - name: Publish immutable version assets
+        if: inputs.operation == 'prepare'
+        run: |
+          set -euo pipefail
+          gh release create "v$VERSION" .release-work/assets/* --target "$GITHUB_SHA" --title "EnderChest $VERSION" --notes-file "docs/releases/$VERSION.md" --prerelease --latest=false
+      - name: Verify public candidate or promote exact accepted bytes
+        run: |
+          set -euo pipefail
+          # An empty credential directory proves anonymous digest retrieval.
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          node scripts/promote-update-release.mjs

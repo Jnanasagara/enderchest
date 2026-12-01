@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
+import { createServer } from "node:net";
 import { renderSetupEnv } from "../scripts/setup-wizard-core.mjs";
 
 const identity = "a97e85fd50a3496380eed51d191dcc82";
@@ -15,6 +16,10 @@ if [[ "$1 $2 $3 $4 $5" == "run --rm -i node:22-bookworm node" ]]; then shift 5; 
 `;
 
 async function linuxFixture(prefix = "setup-state-test-") {
+  const listener=createServer();
+  await new Promise(resolve=>listener.listen(0,"127.0.0.1",resolve));
+  const fixturePort=listener.address().port;
+  await new Promise(resolve=>listener.close(resolve));
   await mkdir("backups", { recursive: true });
   const root = await mkdtemp(path.resolve("backups", prefix));
   await mkdir(path.join(root, "docker"));
@@ -23,6 +28,7 @@ async function linuxFixture(prefix = "setup-state-test-") {
   await copyFile("scripts/guided-environment.sh", path.join(root, "scripts/guided-environment.sh"));
   for (const file of ["setup.sh", "publish.sh"]) await copyFile(file, path.join(root, file));
   await copyFile("docker/garage.toml", path.join(root, "docker/garage.toml"));
+  await writeFile(path.join(root,"setup.sh"),(await readFile(path.join(root,"setup.sh"),"utf8")).replace("port_available 3000",`port_available ${fixturePort}`));
   await writeFile(path.join(root, "bin/docker"), `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> docker-calls
 ${linuxComposeMock}
@@ -362,7 +368,11 @@ test("Linux setup corrects a rejected pending folder without rotating server sec
     await mkdir(path.join(root, "bin"));
     await mkdir(path.join(root, "rejected-storage"));
     await writeFile(path.join(root, "rejected-storage/keep.txt"), "user bytes");
-    await copyFile("setup.sh", path.join(root, "setup.sh"));
+    const listener=createServer();
+    await new Promise(resolve=>listener.listen(0,"127.0.0.1",resolve));
+    const fixturePort=listener.address().port;
+    await new Promise(resolve=>listener.close(resolve));
+    await writeFile(path.join(root,"setup.sh"),(await readFile("setup.sh","utf8")).replace("port_available 3000",`port_available ${fixturePort}`));
     await mkdir(path.join(root, "scripts"));
     await copyFile("scripts/guided-environment.sh", path.join(root, "scripts/guided-environment.sh"));
     await copyFile("docker/garage.toml", path.join(root, "docker/garage.toml"));

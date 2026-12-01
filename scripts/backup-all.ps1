@@ -5,6 +5,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if ((Test-Path -LiteralPath (Join-Path $root 'docker/.managed/intent.json')) -or (Test-Path -LiteralPath (Join-Path $root 'docker/.managed/in-progress'))) {
+  if ($PSBoundParameters.Count) {throw 'Managed backup uses the registered destination; path overrides are unavailable.'}
+  & (Join-Path $PSScriptRoot 'enable-updates.ps1') -Operation 'backup'
+  return
+}
 $previous = Get-Location
 $destinationRoot = if ([IO.Path]::IsPathRooted($Destination)) { $Destination } else { Join-Path $root $Destination }
 $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")

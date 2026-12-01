@@ -2,6 +2,12 @@ param([switch]$EditPending, [switch]$AdoptStorage, [switch]$CheckOnly)
 
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if ((Test-Path -LiteralPath (Join-Path $root 'docker/.managed/intent.json')) -or (Test-Path -LiteralPath (Join-Path $root 'docker/.managed/in-progress'))) {
+  if ($EditPending -or $AdoptStorage) {throw 'Managed setup uses durable selection; legacy edits are unavailable.'}
+  $operation=if ($CheckOnly) {'check'} else {'start'}
+  & (Join-Path $PSScriptRoot 'enable-updates.ps1') -Operation $operation
+  return
+}
 $previous = Get-Location
 $envFile = Join-Path $root "docker/.env"
 $pendingEnv = Join-Path $root "docker/.env.pending"

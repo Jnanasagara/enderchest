@@ -2,6 +2,11 @@ param([string]$BaseUrl = "http://localhost:3000")
 
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if ((Test-Path -LiteralPath (Join-Path $root 'docker/.managed/intent.json')) -or (Test-Path -LiteralPath (Join-Path $root 'docker/.managed/in-progress'))) {
+  if ($PSBoundParameters.Count) {throw 'Managed health uses the registered gateway; URL overrides are unavailable.'}
+  & (Join-Path $PSScriptRoot 'enable-updates.ps1') -Operation 'health'
+  return
+}
 $previous = Get-Location
 try {
   Set-Location $root
