@@ -36,6 +36,7 @@ function nodes(node) {
 function text(node) {
   if (Array.isArray(node)) return node.map(text).join("");
   if (node === null || node === undefined || typeof node === "boolean") return "";
+  if (node.props?.["aria-hidden"] === "true") return "";
   return typeof node === "object" ? text(node.props?.children) : String(node);
 }
 
@@ -93,6 +94,7 @@ function driveHarness(intercept = () => undefined) {
     react, "react/jsx-runtime": { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }), Fragment: "fragment" },
     "next/link": () => null, "next/navigation": { useRouter: () => router }, "lucide-react": new Proxy({}, { get: () => () => null }),
     "@/app/ui/theme-toggle": () => null, "@/app/lib/client-api": { api, ApiError, csrfToken: () => "test", formatBytes: String },
+    "@/app/lib/file-presentation": loadModule("app/lib/file-presentation.ts", {}),
   }, { FormData: UploadBody, XMLHttpRequest: Upload }).default;
   function render() { index = 0; dirty = false; tree = Drive(); for (const effect of effects.splice(0)) effect(); }
   async function flush() {
