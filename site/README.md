@@ -4,9 +4,11 @@ This is a standalone static site. It is separate from every self-hosted
 EnderChest instance; do not deploy the app's Docker stack on the product-site
 project. The product site has no user accounts, file storage, or tunnel relay.
 
-`vendor/locomotive-scroll.min.js` is Locomotive Scroll v5.0.1 (MIT), bundled
-locally for desktop wheel scrolling. Touch layouts and reduced-motion users
-retain native scrolling. Source: https://github.com/locomotivemtl/locomotive-scroll
+The site uses native browser scrolling. The previous 3D chest and scroll
+vendors remain in the tree with their licenses, but are not loaded by the pages.
+Overpass is self-hosted in `assets/fonts/` under the included SIL Open Font License.
+The product screenshot uses example files and previews the upcoming interface;
+the public download links remain on 0.1.5.
 
 ## Build the download assets
 

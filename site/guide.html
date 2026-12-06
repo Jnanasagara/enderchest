@@ -3,21 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#152521">
+  <meta name="theme-color" content="#121212">
   <meta name="description" content="Install EnderChest on Windows or Linux, then invite people to your own server.">
   <link rel="canonical" href="https://enderchest.space/guide.html">
   <title>Install guide | EnderChest</title>
   <link rel="icon" href="/assets/enderchest-mark.png" type="image/png">
+  <link rel="preload" href="/assets/fonts/overpass-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/styles.css">
-  <script src="/vendor/locomotive-scroll.min.js" defer></script>
   <script src="/site.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header"><div class="wrap header-inner"><a class="brand" href="/"><img class="brand-mark" src="/assets/enderchest-mark.png" alt="" width="32" height="32"><span>EnderChest</span></a><nav class="main-nav" aria-label="Main navigation"><a href="/#why">The idea</a><a href="/#inside">Inside</a><a href="/#setup">Set up</a><a href="/#access">Remote access</a></nav><a class="header-cta" href="/#download">Get EnderChest <span aria-hidden="true">↗</span></a><button class="menu-toggle" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="mobile-nav"><span></span><span></span><span></span></button></div><nav class="mobile-nav" id="mobile-nav" aria-label="Mobile navigation" hidden><a href="/#why">The idea</a><a href="/#inside">Inside</a><a href="/#setup">Set up</a><a href="/#access">Remote access</a><a href="/#download">Get EnderChest</a></nav></header>
   <main id="main" class="guide-main"><div class="wrap guide-layout">
-    <aside class="guide-sidebar"><p class="eyebrow">INSTALL GUIDE</p><a href="#before">Before you begin</a><a href="#windows">Windows</a><a href="#linux">Linux</a><a href="#publish">Invite remotely</a><a href="#backup">Backups & updates</a><a href="#help">When setup stops</a></aside>
-    <article class="guide-content"><p class="eyebrow">START HERE</p><h1>Set up your own EnderChest.</h1><p class="guide-lede">EnderChest runs on your computer. This website is only the download and guide; it does not host your files or your invited users.</p>
+    <aside class="guide-sidebar"><p class="guide-label">Install guide</p><a href="#before">Before you begin</a><a href="#windows">Windows</a><a href="#linux">Linux</a><a href="#publish">Invite remotely</a><a href="#backup">Backups & updates</a><a href="#help">When setup stops</a></aside>
+    <article class="guide-content"><p class="eyebrow">Install guide</p><h1>Set up your own EnderChest.</h1><p class="guide-lede">EnderChest runs on your computer. This website is only the download and guide; it does not host your files or your invited users.</p>
       <section id="before"><h2>Before you begin</h2><ul><li>A Windows 10/11 or current Linux computer that can stay powered on.</li><li>Docker Desktop on Windows, or Docker Engine <em>and</em> the Compose plugin on Linux. Start Docker first.</li><li>An internet connection for the first Docker image download and app build.</li><li>A new or empty folder for uploaded file bytes, plus room for database and Garage metadata.</li></ul><p>Download the <a href="/downloads/EnderChest-0.1.5.zip">Windows ZIP</a> or <a href="/downloads/EnderChest-0.1.5.tar.gz">Linux tar.gz</a> and extract the <em>whole</em> archive. The setup launcher needs the files beside it; it will not work by itself.</p></section>
       <section id="windows"><h2>Windows</h2><ol><li><a href="https://docs.docker.com/desktop/setup/install/windows-install/" target="_blank" rel="noopener noreferrer">Install Docker Desktop</a>, open it, and wait until the Docker engine says it is running. Docker Desktop may require WSL 2 or virtualization.</li><li>Extract the ZIP. Open the extracted <code>EnderChest-0.1.5</code> folder.</li><li>Double-click <code>Setup-EnderChest.cmd</code>. The setup page asks for the first admin account and a new or empty folder for your files.</li><li>Keep the setup window open while Docker builds. When it reports ready, open <a href="http://localhost:3000">http://localhost:3000</a> on the host and sign in.</li></ol><p>Windows may ask whether to run a downloaded script. Inspect the files first; the <a href="https://github.com/Jnanasagara/enderchest" target="_blank" rel="noopener noreferrer">source is on GitHub</a>.</p></section>
       <section id="linux"><h2>Ubuntu, Mint & other Linux hosts</h2><ol><li>Install <a href="https://docs.docker.com/engine/install/" target="_blank" rel="noopener noreferrer">Docker Engine</a> and the <a href="https://docs.docker.com/compose/install/linux/" target="_blank" rel="noopener noreferrer">Compose plugin</a>. Start Docker. Check that <code>docker info</code> and <code>docker compose version</code> work for your user. You may need to sign out and back in after changing Docker group membership.</li><li>Extract the archive, enter its folder, and run setup:</li></ol><pre><code>tar -xzf EnderChest-0.1.5.tar.gz

@@ -3,7 +3,7 @@
 import { FormEvent, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { HardDrive, ArrowRight } from "lucide-react";
+import { ArrowRight } from "lucide-react";
 import { api } from "@/app/lib/client-api";
 import ThemeToggle from "@/app/ui/theme-toggle";
 
@@ -37,7 +37,7 @@ export default function AuthForm({ mode, initialInvite = "" }: { mode: "login" |
       <p className="auth-subtitle">{registered ? "Your account was created. Sign in to access your files." : mode === "login" ? "Access your private files." : "Use the invitation from your administrator."}</p>
       <form onSubmit={submit} className="auth-form">
         <label>Email address<input type="email" autoComplete="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="you@example.com" /></label>
-        <label>Password<input type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} required minLength={mode === "register" ? 12 : undefined} value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter your password" /></label>
+        <label>Password<input type="password" autoComplete={signingIn ? "current-password" : "new-password"} required minLength={!signingIn ? 12 : undefined} value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter your password" /></label>
         {!signingIn && <label>Invitation code<input required value={inviteToken} onChange={e => setInviteToken(e.target.value)} placeholder="Paste invitation code" /></label>}
         {error && <p className="form-error" role="alert">{error}</p>}
         <button className="primary-button auth-submit" disabled={pending}>{pending ? "Please wait..." : signingIn ? "Sign in" : "Create account"}<ArrowRight size={17}/></button>

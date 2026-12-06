@@ -1,0 +1,8 @@
+The EnderChest interface screenshot uses generated example file names and sample landscape photos. It contains no user files or account data.
+
+Sample photo sources (Unsplash):
+https://images.unsplash.com/photo-1464822759023-fed622ff2c3b
+https://images.unsplash.com/photo-1470770841072-f978cf4d019e
+https://images.unsplash.com/photo-1441974231531-c6227db76b6e
+
+The sample photos are only part of the illustrative screenshot, not bundled demo files in EnderChest.

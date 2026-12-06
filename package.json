@@ -10,7 +10,7 @@
     "test:admin": "node --test tests/admin-api.test.mjs",
     "test:storage": "node --test tests/storage-api.test.mjs",
     "test:s3": "node --env-file=docker/.env --import tsx tests/s3-presigned-smoke.mjs",
-    "test:unit": "node --import tsx --test tests/parse-upload.test.mjs tests/file-response.test.mjs tests/password.test.mjs tests/cleanup-config.test.mjs tests/drive-state.test.mjs tests/public-url.test.mjs tests/public-link.test.mjs tests/publish-config.test.mjs tests/request.test.mjs tests/host-status.test.mjs tests/storage-input.test.mjs tests/empty-storage.test.mjs tests/account-ui.test.mjs tests/api-validation.test.mjs tests/search-ui.test.mjs",
+    "test:unit": "node --import tsx --test tests/parse-upload.test.mjs tests/file-response.test.mjs tests/password.test.mjs tests/cleanup-config.test.mjs tests/drive-state.test.mjs tests/public-url.test.mjs tests/public-link.test.mjs tests/publish-config.test.mjs tests/request.test.mjs tests/host-status.test.mjs tests/storage-input.test.mjs tests/empty-storage.test.mjs tests/account-ui.test.mjs tests/api-validation.test.mjs tests/search-ui.test.mjs tests/drive-ui.test.mjs",
     "test:security": "node --test tests/security-api.test.mjs",
     "test:setup": "node --test tests/setup-wizard.test.mjs tests/setup-wizard-web.test.mjs tests/setup-storage-mount.test.mjs",
     "test:updater": "node --import tsx --test --experimental-test-isolation=none tests/updater-*.test.mjs",

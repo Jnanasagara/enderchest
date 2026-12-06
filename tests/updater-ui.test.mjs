@@ -114,6 +114,9 @@ async function fixture(t, { persistQueue = false } = {}) {
     } else if (req.url === "/fixture.css") {
       res.setHeader("content-type", "text/css");
       res.end(css);
+    } else if (req.url === "/fonts/overpass-latin.woff2") {
+      res.setHeader("content-type", "font/woff2");
+      res.end(await readFile("public/fonts/overpass-latin.woff2"));
     } else if (req.url === "/enderchest-mark.png") {
       res.setHeader("content-type", "image/png");
       res.end(await readFile("public/enderchest-mark.png"));

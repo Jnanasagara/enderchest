@@ -3,6 +3,19 @@ import { test } from "node:test";
 import { driveHarness, deferred } from "./helpers/search-drive.mjs";
 
 const page = (name, nextCursor) => ({ quota: { allocated_bytes: "1000", used_bytes: "0" }, folders: [], files: [{ id: name, name, size: 0 }], pagination: { hasMore: Boolean(nextCursor), nextCursor } });
+
+test("Recent opens with the newest files first instead of alphabetical order", async () => {
+  const drive = driveHarness(url => url.startsWith("/api/library?") ? {
+    quota: { allocated_bytes: "1000", used_bytes: "10" }, folders: [],
+    files: [
+      { id: "old", name: "Alpine.pdf", size: 10, updatedAt: "2026-12-01T10:00:00Z" },
+      { id: "new", name: "Weekend.jpg", size: 10, updatedAt: "2026-12-06T10:00:00Z" },
+    ],
+  } : undefined);
+  await drive.mount();
+  await drive.click("Recent");
+  assert.deepEqual(drive.rows(), ["Weekend.jpg", "Alpine.pdf"]);
+});
 function pages(url) {
   const params = new URL(url, "http://localhost").searchParams;
   if (!url.startsWith("/api/library?") || !params.get("q")) return;

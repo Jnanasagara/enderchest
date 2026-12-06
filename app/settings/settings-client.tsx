@@ -2,7 +2,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowLeft, HardDrive, LogOut, ShieldCheck } from "lucide-react";
+import { ArrowLeft, LogOut, ShieldCheck } from "lucide-react";
 import { api, formatBytes } from "@/app/lib/client-api";
 import ThemeToggle from "@/app/ui/theme-toggle";
 

@@ -12,55 +12,7 @@ mobileNav?.querySelectorAll('a').forEach(link => link.addEventListener('click', 
   toggle.setAttribute('aria-label', 'Open menu');
 }));
 
-const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-const desktopScroll = window.matchMedia('(min-width: 1025px) and (hover: hover) and (pointer: fine)');
-let locomotiveScroll;
-
-function syncScrollMode() {
-  if (desktopScroll.matches && !reducedMotion.matches && window.LocomotiveScroll) {
-    locomotiveScroll ??= new window.LocomotiveScroll({
-      lenisOptions: { smoothTouch: false, duration: 1.05 },
-    });
-  } else if (locomotiveScroll) {
-    locomotiveScroll.destroy();
-    locomotiveScroll = null;
-  }
-}
-
-desktopScroll.addEventListener('change', syncScrollMode);
-reducedMotion.addEventListener('change', syncScrollMode);
-syncScrollMode();
-
-function scrollToAnchor(target) {
-  const start = window.scrollY;
-  const offset = window.innerWidth <= 900 ? 22 : 32;
-  const destination = Math.max(0, Math.min(
-    target.getBoundingClientRect().top + start - offset,
-    document.scrollingElement.scrollHeight - window.innerHeight,
-  ));
-  const focusTarget = () => {
-    if (!target.hasAttribute('tabindex')) {
-      target.setAttribute('tabindex', '-1');
-      target.addEventListener('blur', () => target.removeAttribute('tabindex'), { once: true });
-    }
-    target.focus({ preventScroll: true });
-  };
-
-  if (reducedMotion.matches || Math.abs(destination - start) < 2) {
-    locomotiveScroll?.scrollTo(destination, { immediate: true });
-    window.scrollTo(0, destination);
-    focusTarget();
-    return;
-  }
-
-  if (locomotiveScroll) {
-    locomotiveScroll.scrollTo(destination, { duration: 0.8, onComplete: focusTarget });
-  } else {
-    focusTarget();
-    window.scrollTo({ top: destination, behavior: 'smooth' });
-  }
-}
-
+// Native scrolling keeps browser history, keyboard navigation, and touch predictable.
 document.addEventListener('click', event => {
   const link = event.target.closest('a[href*="#"]');
   if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -68,9 +20,21 @@ document.addEventListener('click', event => {
   if (url.origin !== location.origin || url.pathname !== location.pathname || !url.hash) return;
   const target = document.getElementById(decodeURIComponent(url.hash.slice(1)));
   if (!target) return;
-  event.preventDefault();
-  if (location.hash !== url.hash) history.pushState(null, '', url.hash);
-  scrollToAnchor(target);
+  // Focus the destination while allowing the browser to perform its normal anchor scroll.
+  if (!target.hasAttribute('tabindex')) {
+    target.setAttribute('tabindex', '-1');
+    target.addEventListener('blur', () => target.removeAttribute('tabindex'), { once: true });
+  }
+  target.focus({ preventScroll: true });
+});
+
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && toggle?.getAttribute('aria-expanded') === 'true') {
+    mobileNav.hidden = true;
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-label', 'Open menu');
+    toggle.focus();
+  }
 });
 
 for (const list of document.querySelectorAll('[role="tablist"]')) {
