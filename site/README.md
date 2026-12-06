@@ -4,8 +4,10 @@ This is a standalone static site. It is separate from every self-hosted
 EnderChest instance; do not deploy the app's Docker stack on the product-site
 project. The product site has no user accounts, file storage, or tunnel relay.
 
-The site uses native browser scrolling. The previous 3D chest and scroll
-vendors remain in the tree with their licenses, but are not loaded by the pages.
+The site uses native browser scrolling. The desktop hero chest opens on hover,
+using the existing 3D model and Three.js assets. Rendering pauses while idle or
+offscreen, with a static image fallback when WebGL is unavailable. The previous
+scroll vendor remains in the tree with its license but is not loaded.
 Overpass is self-hosted in `assets/fonts/` under the included SIL Open Font License.
 The product screenshot uses example files and previews the upcoming interface;
 the public download links remain on 0.1.5.

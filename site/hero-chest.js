@@ -1,7 +1,7 @@
 const hero = document.querySelector('.hero');
 const art = hero?.querySelector('.hero-art');
 const canvas = hero?.querySelector('.hero-canvas');
-const desktopScene = matchMedia('(min-width: 701px)');
+const desktopScene = matchMedia('(min-width: 768px)');
 let started = false;
 
 async function startChest() {
@@ -99,20 +99,26 @@ async function startChest() {
     let hovered = false;
     let pinned = false;
     let visible = true;
+    let framePending = false;
+
+    function requestRender() {
+      if (framePending) return;
+      framePending = true;
+      requestAnimationFrame(frame);
+    }
 
     function resize() {
-      const width = Math.max(1, Math.round(hero.clientWidth));
-      const height = Math.max(1, Math.round(hero.clientHeight));
-      renderer.setSize(width, height, false);
-      const viewHeight = width <= 900 ? 6.2 : 5.9;
-      camera.top = viewHeight / 2;
+      const width = Math.max(1, Math.round(art.clientWidth));
+      const height = Math.max(1, Math.round(art.clientHeight));
+      renderer.setSize(width, Math.round(height * 1.4), false);
+      const viewHeight = 5.2;
+      camera.top = viewHeight * 0.9;
       camera.bottom = -viewHeight / 2;
       camera.left = -viewHeight * width / height / 2;
       camera.right = viewHeight * width / height / 2;
       camera.updateProjectionMatrix();
-      chest.scale.setScalar(width <= 760 ? 0.52 : width <= 1000 ? 0.63 : 0.75);
-      const chestX = width <= 760 ? 2.35 : width <= 900 ? 2.0 : width <= 1000 ? 2.6 : Math.min(4.23, 2.88 + (width - 1000) * 0.003);
-      chest.position.set(chestX, width <= 900 ? -0.25 : 0.4 + Math.max(0, chestX - 3.35) * 0.35, 0);
+      chest.position.set(0, -0.2, 0);
+      requestRender();
     }
 
     function hit(event) {
@@ -124,29 +130,36 @@ async function startChest() {
 
     hero.addEventListener('pointermove', event => {
       if (event.pointerType === 'touch' || !desktopScene.matches) return;
-      hovered = hit(event);
+      const next = hit(event);
+      if (next === hovered) return;
+      hovered = next;
       hero.dataset.chestHover = String(hovered);
+      requestRender();
     });
     hero.addEventListener('pointerleave', () => {
       hovered = false;
       hero.dataset.chestHover = 'false';
+      requestRender();
     });
     hero.addEventListener('click', event => {
       if (!desktopScene.matches || event.target.closest('a, button') || !hit(event)) return;
       pinned = !pinned;
       hero.dataset.chestOpen = String(pinned);
+      requestRender();
     });
 
-    new ResizeObserver(resize).observe(hero);
-    new IntersectionObserver(entries => { visible = entries[0]?.isIntersecting ?? true; }).observe(hero);
+    new ResizeObserver(resize).observe(art);
+    new IntersectionObserver(entries => { visible = entries[0]?.isIntersecting ?? true; if (visible) requestRender(); }).observe(art);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) requestRender(); });
+    reducedMotion.addEventListener('change', requestRender);
     resize();
 
-    function frame(time) {
-      requestAnimationFrame(frame);
-      if (!visible || !desktopScene.matches) return;
+    function frame() {
+      framePending = false;
+      if (!visible || document.hidden || !desktopScene.matches) return;
       const target = hovered || pinned ? 0.5 : 0;
       const current = lid.userData.openness ?? 0;
-      const openness = reducedMotion.matches ? target : THREE.MathUtils.lerp(current, target, 0.12);
+      const openness = reducedMotion.matches || Math.abs(current - target) < 0.001 ? target : THREE.MathUtils.lerp(current, target, 0.12);
       lid.userData.openness = openness;
       hero.dataset.chestOpenness = openness.toFixed(2);
       lid.quaternion.slerpQuaternions(closed, open, openness);
@@ -157,11 +170,10 @@ async function startChest() {
         folder.scale.setScalar(0.72 + rise * 0.28);
       }
       hero.dataset.folderLift = THREE.MathUtils.smoothstep(openness, 0.09, 0.43).toFixed(2);
-      chest.rotation.y = reducedMotion.matches ? 0 : Math.sin(time * 0.0003) * 0.018;
       renderer.render(scene, camera);
       hero.dataset.chestReady = 'true';
+      if (openness !== target) requestRender();
     }
-    requestAnimationFrame(frame);
   } catch (error) {
     art.classList.add('is-fallback');
     hero.dataset.chestReady = 'fallback';
