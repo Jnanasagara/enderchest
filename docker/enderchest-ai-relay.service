@@ -1,0 +1,13 @@
+[Unit]
+Description=Local Ollama socket for EnderChest
+After=ollama.service
+Wants=ollama.service
+
+[Service]
+ExecStart=/usr/bin/socat UNIX-LISTEN:%h/.local/share/enderchest-ai/ollama.sock,mode=0600,fork,unlink-early TCP:127.0.0.1:11434
+Restart=on-failure
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

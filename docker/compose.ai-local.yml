@@ -1,0 +1,12 @@
+services:
+  app:
+    environment:
+      ENDER_AI_MODEL: ${ENDER_AI_MODEL:?Set the installed Ollama model name}
+      ENDER_AI_SOCKET_PATH: /run/enderchest-ai/ollama.sock
+    volumes:
+      - type: bind
+        source: ${ENDER_AI_SOCKET_DIR:?Set the private host socket directory}
+        target: /run/enderchest-ai
+        read_only: true
+        bind:
+          create_host_path: false

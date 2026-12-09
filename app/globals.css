@@ -342,7 +342,7 @@ input::placeholder { color: var(--muted); opacity: 1; }
   .file-grid .row-actions { top: 5px; right: 5px; padding: 0; border-radius: 8px; }
   .file-grid .row-actions .icon-button, .file-grid .item-menu summary { width: 44px; height: 44px; }
   .collection-heading { font-size: 13px; margin-bottom: 11px; }
-  .mobile-bottom-nav { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); grid-column: 1; grid-row: 3; padding: 7px 8px max(7px,env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--bg); }
+  .mobile-bottom-nav { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); grid-column: 1; grid-row: 3; padding: 7px 8px max(7px,env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--bg); }
   .mobile-bottom-nav > button, .mobile-bottom-nav > a { display: flex; flex-direction: column; align-items: center; gap: 4px; min-height: 50px; padding: 4px; border: 0; background: transparent; color: var(--muted); font-size: 10px; font-weight: 550; }
   .mobile-bottom-nav svg { width: 46px; height: 27px; padding: 3px 10px; border-radius: 18px; }
   .mobile-bottom-nav .active { color: var(--blue); }
