@@ -1,18 +1,13 @@
 [Unit]
 Description=Local Ollama socket for EnderChest
-After=network.target
+After=ollama.service
+Wants=ollama.service
 
 [Service]
-DynamicUser=yes
-RuntimeDirectory=enderchest-ai
-RuntimeDirectoryMode=0755
-ExecStart=/usr/bin/socat UNIX-LISTEN:/run/enderchest-ai/ollama.sock,mode=0666,fork TCP:127.0.0.1:11434
+ExecStart=/usr/bin/socat UNIX-LISTEN:%h/.local/share/enderchest-ai/ollama.sock,mode=0600,fork,unlink-early TCP:127.0.0.1:11434
 Restart=on-failure
 NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-RestrictAddressFamilies=AF_UNIX AF_INET
+UMask=0077
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

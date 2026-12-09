@@ -5,7 +5,7 @@ services:
       ENDER_AI_SOCKET_PATH: /run/enderchest-ai/ollama.sock
     volumes:
       - type: bind
-        source: /run/enderchest-ai
+        source: ${ENDER_AI_SOCKET_DIR:?Set the private host socket directory}
         target: /run/enderchest-ai
         read_only: true
         bind:

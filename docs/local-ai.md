@@ -19,21 +19,25 @@ The relay uses the distribution's `socat` package and systemd. Inspect the unit
 before installing it:
 
 ```sh
-sudo install -m 644 docker/enderchest-ai-relay.service /etc/systemd/system/
-sudo mkdir -p /etc/systemd/system/docker.service.d
-sudo install -m 644 docker/enderchest-ai-docker.conf /etc/systemd/system/docker.service.d/enderchest-ai.conf
-sudo systemctl daemon-reload
-sudo systemctl enable --now enderchest-ai-relay
+mkdir -p "$HOME/.config/systemd/user"
+install -d -m 700 "$HOME/.local/share/enderchest-ai"
+install -m 644 docker/enderchest-ai-relay.service "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now enderchest-ai-relay
 ```
 
-Set `ENDER_AI_MODEL=qwen3.5:4b` in the installed private Docker env file, using
-the exact model name from `ollama list`. Include `-f docker/compose.ai-local.yml`
+Set `ENDER_AI_MODEL=qwen3.5:4b` and
+`ENDER_AI_SOCKET_DIR=/home/YOUR_USER/.local/share/enderchest-ai` in the installed
+private Docker env file, using the exact model name from `ollama list` and an
+absolute directory path. Include `-f docker/compose.ai-local.yml`
 in the installation's existing Compose command (keep its original project,
 env files, storage and publishing overlays). Recreate **only the app** with
 the updated image. Keep including this overlay on future app recreations.
-The Docker drop-in starts the relay before Docker on future boots. No Docker
-restart is needed when installing it. Ollama itself must also be running; a
-user-level Ollama service may start only when the host logs into Linux.
+The socket directory is persistent so a reboot does not prevent the file app
+from starting. AI is offline until Ollama and the relay run. User services
+usually start at Linux login; an administrator can configure systemd lingering
+if they want them running before login. The mount assumes the app's default
+root container user; a rootless/remapped daemon needs matching socket access.
 
 ## Other Ollama hosts / Docker Desktop
 
